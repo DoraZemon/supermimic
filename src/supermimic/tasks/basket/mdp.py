@@ -15,6 +15,7 @@ from .assets import RIGHT_HAND_CLOSED_TARGETS
 if TYPE_CHECKING:
   from mjlab.entity import Entity
   from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.sensor import ContactSensor
 
 
 TABLE_A_TOP_Z: float = 0.74
@@ -308,6 +309,55 @@ def root_vel_penalty(
   lin_sq = torch.sum(robot.data.root_link_lin_vel_w[:, :2] ** 2, dim=-1)
   ang_sq = robot.data.root_link_ang_vel_w[:, 2] ** 2
   return lin_sq + 0.5 * ang_sq
+
+
+def table_contact_penalty(
+  env: ManagerBasedRlEnv,
+  sensor_name: str = "robot_table_a_contact",
+) -> torch.Tensor:
+  """Return 1.0 when any part of the robot touches Table A, else 0.0."""
+  sensor: ContactSensor = env.scene[sensor_name]
+  assert sensor.data.found is not None
+  return (sensor.data.found > 0).any(dim=-1).float()
+
+
+# ---------------------------------------------------------------------------
+# Metrics (unweighted diagnostics logged to W&B / TensorBoard)
+# ---------------------------------------------------------------------------
+
+
+def palm_to_handle_dist(
+  env: ManagerBasedRlEnv,
+  robot_cfg: SceneEntityCfg,
+  basket_cfg: SceneEntityCfg,
+) -> torch.Tensor:
+  """Euclidean distance (m) from right_palm_grasp to basket_handle_center."""
+  palm_pos_w, _, handle_pos_w, _ = _palm_and_handle_pose(env, robot_cfg, basket_cfg)
+  return torch.norm(handle_pos_w - palm_pos_w, dim=-1)
+
+
+def basket_lift_height(
+  env: ManagerBasedRlEnv,
+  basket_cfg: SceneEntityCfg = _DEFAULT_BASKET_CFG,
+) -> torch.Tensor:
+  """Basket bottom height (m) above Table A surface (clamped >= 0)."""
+  basket: Entity = env.scene[basket_cfg.name]
+  return torch.clamp(basket.data.root_link_pos_w[:, 2] - TABLE_A_TOP_Z, min=0.0)
+
+
+def lift_success(
+  env: ManagerBasedRlEnv,
+  robot_cfg: SceneEntityCfg,
+  basket_cfg: SceneEntityCfg,
+  min_lift: float = 0.08,
+  max_dist: float = 0.08,
+) -> torch.Tensor:
+  """Binary success indicator (1.0 when basket is lifted >= min_lift while grasped)."""
+  palm_pos_w, _, handle_pos_w, _ = _palm_and_handle_pose(env, robot_cfg, basket_cfg)
+  basket: Entity = env.scene[basket_cfg.name]
+  dist = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
+  dz = basket.data.root_link_pos_w[:, 2] - TABLE_A_TOP_Z
+  return ((dz >= min_lift) & (dist < max_dist)).float()
 
 
 # ---------------------------------------------------------------------------

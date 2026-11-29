@@ -7,11 +7,13 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
 from mjlab.managers.action_manager import ActionTermCfg
 from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
@@ -207,6 +209,38 @@ def g1_basket_v1_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=-2.0,
       params={"asset_cfg": SceneEntityCfg("robot", joint_names=(".*",))},
     ),
+    "table_contact": RewardTermCfg(
+      func=basket_mdp.table_contact_penalty,
+      weight=-2.0,
+      params={"sensor_name": "robot_table_a_contact"},
+    ),
+  }
+
+  metrics = {
+    "palm_to_handle_dist": MetricsTermCfg(
+      func=basket_mdp.palm_to_handle_dist,
+      params={"robot_cfg": palm_cfg, "basket_cfg": handle_cfg},
+      reduce="mean",
+    ),
+    "basket_max_lift_height": MetricsTermCfg(
+      func=basket_mdp.basket_lift_height,
+      reduce="max",
+    ),
+    "lift_success": MetricsTermCfg(
+      func=basket_mdp.lift_success,
+      params={
+        "robot_cfg": palm_cfg,
+        "basket_cfg": handle_cfg,
+        "min_lift": 0.08,
+        "max_dist": 0.08,
+      },
+      reduce="max",
+    ),
+    "table_contact_rate": MetricsTermCfg(
+      func=basket_mdp.table_contact_penalty,
+      params={"sensor_name": "robot_table_a_contact"},
+      reduce="mean",
+    ),
   }
 
   terminations = {
@@ -214,6 +248,15 @@ def g1_basket_v1_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "fell_over": TerminationTermCfg(func=basket_mdp.robot_fell_over),
     "basket_dropped": TerminationTermCfg(func=basket_mdp.basket_dropped),
   }
+
+  robot_table_a_contact_cfg = ContactSensorCfg(
+    name="robot_table_a_contact",
+    primary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
+    secondary=ContactMatch(mode="body", pattern="table_a", entity="table_a"),
+    fields=("found", "force"),
+    reduce="maxforce",
+    num_slots=1,
+  )
 
   cfg = ManagerBasedRlEnvCfg(
     scene=SceneCfg(
@@ -224,6 +267,7 @@ def g1_basket_v1_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "table_b": get_table_b_cfg(),
         "basket": get_basket_cfg(),
       },
+      sensors=(robot_table_a_contact_cfg,),
       num_envs=2048,
       env_spacing=0.0,
     ),
@@ -232,6 +276,7 @@ def g1_basket_v1_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     commands={},
     events=events,
     rewards=rewards,
+    metrics=metrics,
     terminations=terminations,
     viewer=ViewerConfig(
       origin_type=ViewerConfig.OriginType.ASSET_BODY,
