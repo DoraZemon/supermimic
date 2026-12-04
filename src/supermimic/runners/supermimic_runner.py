@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -80,7 +81,7 @@ class SuperMimicRunnerCfg(BaseRunnerCfg):
   tasks: TasksCfg = field(default_factory=TasksCfg)
   """Per-task hyperparameters."""
   slot_mix: dict[str, float] = field(
-    default_factory=lambda: {"motion": 1.0, "velocity": 0.0}
+    default_factory=lambda: {"motion": 1.0, "velocity": 0.0, "teleop": 0.0}
   )
   """Fractional slot allocation per task. Must sum to 1.0."""
   policy: BpttCfg | ActorCriticCfg = field(default_factory=ActorCriticCfg)
@@ -186,11 +187,22 @@ def build_actor(
     if cfg.actor_obs == "rep_state"
     else representation.proprio_obs_dim(wm.num_actions)
   )
+  task_specs = resolve_task_specs(
+    cfg.tasks,
+    representation,
+    wm.num_goals,
+    device,
+    include_teleop=cfg.slot_mix.get("teleop", 0.0) > 0.0,
+  )
+  task_names = {ts.name for ts in task_specs}
+  effective_slot_mix = {
+    k: v for k, v in cfg.slot_mix.items() if k in task_names or v != 0.0
+  }
   return MultiEncoderAE(
     obs_dim=obs_dim,
     action_dim=wm.num_actions,
-    task_specs=resolve_task_specs(cfg.tasks, representation, wm.num_goals, device),
-    slot_mix=cfg.slot_mix,
+    task_specs=task_specs,
+    slot_mix=effective_slot_mix,
     latent_dim=cfg.latent_dim,
     hidden_dims=cfg.actor_hidden_dims,
     latent_bc_weight=cfg.latent_bc_weight,
@@ -469,6 +481,9 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
       "env_cfg": asdict(self.env.cfg),
       "runner_cfg": asdict(self.cfg),
     }
+    (log_dir / "runner_cfg.json").write_text(
+      json.dumps({"runner_cfg": wandb_config["runner_cfg"]}, indent=2)
+    )
 
     default_name = f"{self.task_id}{name_suffix}-{log_dir.name}"
     wandb.init(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,11 @@ from mjlab.utils.torch import configure_torch_backends
 
 import supermimic.tasks  # noqa: F401
 from supermimic.runners.run_config import check_representation_matches, load_runner_cfg
-from supermimic.runners.supermimic_runner import build_actor, build_world_model
+from supermimic.runners.supermimic_runner import (
+  SuperMimicRunnerCfg,
+  build_actor,
+  build_world_model,
+)
 from supermimic.scripts.viewers import (
   SuperMimicNativeViewer,
   SuperMimicViserViewer,
@@ -33,11 +38,13 @@ from supermimic.utils.wandb_artifacts import (
 
 @dataclass
 class PlayConfig:
-  wandb_path: str
+  wandb_path: str | None = None
+  checkpoint_dir: str | None = None
+  """Local checkpoint directory containing world_model.pt, actor.pt (and optional runner_cfg.json)."""
   motion_file: str | None = None
   nconmax: int | None = None
   """Override contact capacity per environment for playback."""
-  initial_task: Literal["motion", "velocity"] = "motion"
+  initial_task: Literal["motion", "velocity", "teleop"] = "motion"
   """Task selected when the viewer opens. Switch live via the GUI dropdown."""
   device: str | None = None
   num_steps_rollout: int = 1000000
@@ -45,6 +52,9 @@ class PlayConfig:
 
 
 def play(task_id: str, cfg: PlayConfig) -> None:
+  if (cfg.wandb_path is None) == (cfg.checkpoint_dir is None):
+    raise ValueError("Specify exactly one of --wandb-path or --checkpoint-dir")
+
   configure_torch_backends()
   device = cfg.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -57,14 +67,32 @@ def play(task_id: str, cfg: PlayConfig) -> None:
     env_cfg.sim.nconmax = cfg.nconmax
   env_cfg.observations["actor"].enable_corruption = True
 
-  import wandb
+  motion_artifacts = []
+  if cfg.checkpoint_dir is not None:
+    model_dir = Path(os.path.expanduser(cfg.checkpoint_dir))
+    cfg_path = model_dir / "runner_cfg.json"
+    if cfg_path.exists():
+      runner_cfg = load_runner_cfg(json.loads(cfg_path.read_text()))
+      print(f"[INFO] Loaded local runner_cfg from {cfg_path}")
+    else:
+      rep = "maxcoord" if "MaxCoord" in task_id else "gencoord"
+      runner_cfg = SuperMimicRunnerCfg(representation=rep)
+      print(
+        f"[WARN] No runner_cfg.json in {model_dir}; using default SuperMimicRunnerCfg(representation={rep!r})"
+      )
+    check_representation_matches(task_id, runner_cfg.representation)
+    run = None
+  else:
+    import wandb
 
-  print(f"[INFO] Connecting to WandB run: {cfg.wandb_path}")
-  run = wandb.Api().run(cfg.wandb_path)
-  runner_cfg = load_runner_cfg(run.config)
-  check_representation_matches(task_id, runner_cfg.representation)
+    assert cfg.wandb_path is not None
+    print(f"[INFO] Connecting to WandB run: {cfg.wandb_path}")
+    run = wandb.Api().run(cfg.wandb_path)
+    runner_cfg = load_runner_cfg(run.config)
+    check_representation_matches(task_id, runner_cfg.representation)
+    motion_artifacts = [a for a in run.used_artifacts() if a.type == "motions"]
+    model_dir = None
 
-  motion_artifacts = [a for a in run.used_artifacts() if a.type == "motions"]
   command_term = env_cfg.commands["motion"]
   assert isinstance(command_term, MotionCommandCfg)
   motion_names: list[str] = []
@@ -89,6 +117,8 @@ def play(task_id: str, cfg: PlayConfig) -> None:
     )
     motion_names = [a.name.split(":")[0] for a in motion_artifacts]
     print(f"[INFO] Loaded {len(motion_files)} motion(s)")
+  else:
+    raise ValueError("Pass --motion-file when playing from a local --checkpoint-dir")
 
   env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=env_cfg, device=device))
 
@@ -96,7 +126,9 @@ def play(task_id: str, cfg: PlayConfig) -> None:
   representation = wm.representation
   dynamics = wm.dynamics
 
-  model_dir = download_model_dir(run)
+  if model_dir is None:
+    assert run is not None
+    model_dir = download_model_dir(run)
   wm.load_bundle(torch.load(model_dir / "world_model.pt", map_location=device))
   dynamics.eval()
 
