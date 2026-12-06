@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
 
 TABLE_A_TOP_Z: float = 0.74
+TABLE_B_TOP_Z: float = 0.61
+TABLE_B_CENTER_XY: tuple[float, float] = (1.50, -0.24)
 _DEFAULT_ROBOT_CFG = SceneEntityCfg("robot")
 _DEFAULT_BASKET_CFG = SceneEntityCfg("basket")
 
