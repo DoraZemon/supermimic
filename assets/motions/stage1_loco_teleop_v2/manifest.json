@@ -1,0 +1,198 @@
+{
+  "num_clips": 20,
+  "total_frames": 48206,
+  "total_duration_s": 964.1,
+  "vx_mean": 0.2658,
+  "vx_std": 0.4649,
+  "vx_p50": 0.1122,
+  "vx_p95": 1.2268,
+  "vy_mean": 0.0,
+  "vy_std": 0.1776,
+  "wz_mean": 0.0,
+  "wz_std": 0.8092,
+  "wz_frac_lt_neg05": 0.1782,
+  "wz_frac_gt_pos05": 0.1782,
+  "still_frac": 0.2013,
+  "clips": [
+    {
+      "name": "teleop_episode_000005",
+      "category": "teleop",
+      "frames": 1785,
+      "duration_s": 35.7,
+      "vx_p50": 0.018,
+      "wz_p5": -0.332,
+      "wz_p95": 0.447
+    },
+    {
+      "name": "teleop_episode_000005_mir",
+      "category": "teleop_mirror",
+      "frames": 1785,
+      "duration_s": 35.7,
+      "vx_p50": 0.018,
+      "wz_p5": -0.447,
+      "wz_p95": 0.332
+    },
+    {
+      "name": "teleop_episode_000026",
+      "category": "teleop",
+      "frames": 1432,
+      "duration_s": 28.64,
+      "vx_p50": 0.026,
+      "wz_p5": -0.527,
+      "wz_p95": 0.471
+    },
+    {
+      "name": "teleop_episode_000026_mir",
+      "category": "teleop_mirror",
+      "frames": 1432,
+      "duration_s": 28.64,
+      "vx_p50": 0.026,
+      "wz_p5": -0.471,
+      "wz_p95": 0.527
+    },
+    {
+      "name": "teleop_episode_000039",
+      "category": "teleop",
+      "frames": 1508,
+      "duration_s": 30.16,
+      "vx_p50": 0.026,
+      "wz_p5": -0.543,
+      "wz_p95": 0.542
+    },
+    {
+      "name": "teleop_episode_000039_mir",
+      "category": "teleop_mirror",
+      "frames": 1508,
+      "duration_s": 30.16,
+      "vx_p50": 0.026,
+      "wz_p5": -0.542,
+      "wz_p95": 0.543
+    },
+    {
+      "name": "teleop_episode_000045",
+      "category": "teleop",
+      "frames": 1472,
+      "duration_s": 29.44,
+      "vx_p50": 0.027,
+      "wz_p5": -0.501,
+      "wz_p95": 0.555
+    },
+    {
+      "name": "teleop_episode_000045_mir",
+      "category": "teleop_mirror",
+      "frames": 1472,
+      "duration_s": 29.44,
+      "vx_p50": 0.027,
+      "wz_p5": -0.555,
+      "wz_p95": 0.501
+    },
+    {
+      "name": "teleop_episode_000061",
+      "category": "teleop",
+      "frames": 1401,
+      "duration_s": 28.02,
+      "vx_p50": 0.029,
+      "wz_p5": -0.534,
+      "wz_p95": 0.577
+    },
+    {
+      "name": "teleop_episode_000061_mir",
+      "category": "teleop_mirror",
+      "frames": 1401,
+      "duration_s": 28.02,
+      "vx_p50": 0.029,
+      "wz_p5": -0.577,
+      "wz_p95": 0.534
+    },
+    {
+      "name": "lafan_walk1_subject1",
+      "category": "lafan_walk",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.353,
+      "wz_p5": -1.167,
+      "wz_p95": 1.357
+    },
+    {
+      "name": "lafan_walk1_subject1_mir",
+      "category": "lafan_walk_mirror",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.353,
+      "wz_p5": -1.357,
+      "wz_p95": 1.167
+    },
+    {
+      "name": "lafan_walk1_subject2",
+      "category": "lafan_walk",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.042,
+      "wz_p5": -1.181,
+      "wz_p95": 1.789
+    },
+    {
+      "name": "lafan_walk1_subject2_mir",
+      "category": "lafan_walk_mirror",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.042,
+      "wz_p5": -1.789,
+      "wz_p95": 1.181
+    },
+    {
+      "name": "lafan_walk3_subject2",
+      "category": "lafan_walk",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.079,
+      "wz_p5": -1.527,
+      "wz_p95": 1.398
+    },
+    {
+      "name": "lafan_walk3_subject2_mir",
+      "category": "lafan_walk_mirror",
+      "frames": 4001,
+      "duration_s": 80.02,
+      "vx_p50": 0.079,
+      "wz_p5": -1.398,
+      "wz_p95": 1.527
+    },
+    {
+      "name": "carry_walk1_subject1",
+      "category": "carry_walk",
+      "frames": 2251,
+      "duration_s": 45.02,
+      "vx_p50": 1.175,
+      "wz_p5": -1.232,
+      "wz_p95": 1.416
+    },
+    {
+      "name": "carry_walk1_subject1_mir",
+      "category": "carry_walk_mirror",
+      "frames": 2251,
+      "duration_s": 45.02,
+      "vx_p50": 1.175,
+      "wz_p5": -1.416,
+      "wz_p95": 1.232
+    },
+    {
+      "name": "carry_walk1_subject2",
+      "category": "carry_walk",
+      "frames": 2251,
+      "duration_s": 45.02,
+      "vx_p50": 0.766,
+      "wz_p5": -2.229,
+      "wz_p95": 2.638
+    },
+    {
+      "name": "carry_walk1_subject2_mir",
+      "category": "carry_walk_mirror",
+      "frames": 2251,
+      "duration_s": 45.02,
+      "vx_p50": 0.766,
+      "wz_p5": -2.638,
+      "wz_p95": 2.229
+    }
+  ]
+}

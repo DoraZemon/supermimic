@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 
@@ -159,7 +160,7 @@ G1_BASKET_INIT_STATE = EntityCfg.InitialStateCfg(
 def get_g1_dex3_robot_cfg() -> EntityCfg:
   """Create a fresh G1 29-DoF + Dex3-1 EntityCfg."""
   return EntityCfg(
-    init_state=G1_BASKET_INIT_STATE,
+    init_state=copy.deepcopy(G1_BASKET_INIT_STATE),
     spec_fn=get_g1_dex3_spec,
     articulation=G1_DEX3_ARTICULATION,
   )
