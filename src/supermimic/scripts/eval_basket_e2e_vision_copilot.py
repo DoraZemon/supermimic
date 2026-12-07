@@ -1,0 +1,433 @@
+"""End-to-end (Skill 1 -> Transit -> Skill 2) Egocentric Vision Copilot evaluator.
+
+Compares on identical seeds:
+  1. Base Only (Delta a = 0)
+  2. State Teacher E2E (privileged 182D Skill 1 + 190D Skill 2)
+  3. Vision Student E2E (head D435i 64x64 egocentric images + 172D proprio/teleop)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib
+import mediapy as media
+import mjlab.tasks  # noqa: F401
+import numpy as np
+import torch
+import tyro
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.sensor import CameraSensor
+from mjlab.utils.lab_api.math import quat_apply
+from mjlab.viewer import ViewerConfig
+from PIL import Image, ImageDraw
+
+import supermimic.tasks  # noqa: F401
+from supermimic.scripts.eval_basket_e2e_copilot import _load_rsl_rl_actor
+from supermimic.tasks.basket.e2e_copilot import (
+  ResidualTeleopE2EBodyAction,
+  g1_basket_e2e_copilot_v1_env_cfg,
+)
+from supermimic.tasks.basket.egocentric import (
+  G1_HEAD_CAM_FOVY_DEG,
+  G1_HEAD_CAM_NAME,
+  G1_HEAD_CAM_PITCH_DEG,
+  make_g1_head_camera_cfg,
+)
+from supermimic.tasks.basket.mdp import TABLE_A_TOP_Z, TABLE_B_CENTER_XY, TABLE_B_TOP_Z
+from supermimic.tasks.basket.vision_student import (
+  SKILL1_PRIV_DIM,
+  SKILL1_STUDENT_PROPRIO_DIM,
+  SKILL2_PRIV_DIM,
+  SKILL2_STUDENT_PROPRIO_DIM,
+  Skill1VisionStudent,
+  VisionModality,
+  build_vision_input,
+  split_skill1_teacher_obs,
+  split_skill2_teacher_obs,
+)
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+
+@dataclass
+class EvalE2EVisionConfig:
+  stage1_checkpoint_dir: str = "checkpoints/stage1_bimanual_teleop_v2"
+  skill1_teacher: str = "checkpoints/skill1_stage1v2_a060/model_1399.pt"
+  skill2_teacher: str = "checkpoints/skill2_stage1v2/model_1399.pt"
+  skill1_vision: str = "logs/vision_student/e2e_joint_depth_64px_s42/skill1_best.pt"
+  skill2_vision: str = "logs/vision_student/e2e_joint_depth_64px_s42/skill2_best.pt"
+
+  num_envs: int = 32
+  human_noise_scale: float = 1.0
+  episode_length_s: float = 30.0
+  seed: int = 42
+  device: str = "cuda:0"
+  vision_only: bool = False
+  record_video: bool = False
+  video_dir: str = "videos/vision_e2e"
+  video_prefix: str = "basket_e2e_vision_depth"
+  video_fps: int = 25
+  video_camera_mode: str = "overview"
+
+
+def _load_vision_student(
+  ckpt_path: str, *, proprio_dim: int, priv_dim: int, device: str
+) -> tuple[Skill1VisionStudent, VisionModality, int, float, float]:
+  ckpt = torch.load(str(Path(ckpt_path)), map_location=device, weights_only=False)
+  c = ckpt["config"]
+  modality: VisionModality = c["modality"]
+  image_size = int(c["image_size"])
+  min_d = float(c["min_depth_m"])
+  max_d = float(c["max_depth_m"])
+  in_ch = 1 if modality in ("depth", "blind") else 3 if modality == "rgb" else 4
+  net = Skill1VisionStudent(
+    in_channels=in_ch,
+    image_size=image_size,
+    proprio_dim=proprio_dim,
+    action_dim=29,
+    priv_dim=priv_dim,
+  ).to(device)
+  net.load_state_dict(ckpt["model_state_dict"], strict=True)
+  net.eval()
+  return net, modality, image_size, min_d, max_d
+
+
+def _compose_side_by_side(
+  *,
+  third_person: np.ndarray,
+  depth_hw: np.ndarray,
+  cutoff_m: float,
+  left_title: str,
+  right_title: str,
+) -> np.ndarray:
+  h, w = 480, 640
+  tp = Image.fromarray(third_person).resize((w, h), resample=Image.Resampling.BILINEAR)
+  d_draw = ImageDraw.Draw(tp)
+  d_draw.rectangle([(0, 0), (w, 26)], fill=(0, 0, 0))
+  d_draw.text((8, 6), left_title, fill=(255, 255, 255))
+
+  valid = np.isfinite(depth_hw) & (depth_hw > 1e-4)
+  clipped = np.where(valid, np.clip(depth_hw, 0.15, cutoff_m), cutoff_m)
+  norm = np.clip((clipped - 0.15) / max(cutoff_m - 0.15, 1e-6), 0.0, 1.0)
+  rgb_d = (plt.get_cmap("turbo")(1.0 - norm)[:, :, :3] * 255.0).astype(np.uint8)
+  dp = Image.fromarray(rgb_d).resize((h, h), resample=Image.Resampling.NEAREST)
+  r_draw = ImageDraw.Draw(dp)
+  r_draw.rectangle([(0, 0), (h, 26)], fill=(0, 0, 0))
+  r_draw.text((8, 6), right_title, fill=(255, 255, 255))
+
+  return np.concatenate([np.asarray(tp), np.asarray(dp)], axis=1)
+
+
+def _make_e2e_vision_env(
+  cfg: EvalE2EVisionConfig,
+  *,
+  copilot_enabled: bool,
+  image_size: int,
+  need_rgb: bool,
+  record_video: bool = False,
+) -> ManagerBasedRlEnv:
+  env_cfg = g1_basket_e2e_copilot_v1_env_cfg(
+    stage1_checkpoint_dir=cfg.stage1_checkpoint_dir,
+    copilot_enabled=copilot_enabled,
+    human_noise_scale=cfg.human_noise_scale,
+    episode_length_s=cfg.episode_length_s,
+    transit_upper_scale=0.50,
+  )
+  env_cfg.scene.num_envs = cfg.num_envs
+  act_cfg = env_cfg.actions["body_residual"]
+  act_cfg.skill1_alpha_upper = 0.60
+  act_cfg.skill1_human_cfg.standoff_offset_y = 0.42
+  act_cfg.skill1_human_cfg.walk_kp_xy = 1.9
+  act_cfg.skill2_human_cfg.walk_kp_xy = 1.9
+  act_cfg.skill1_human_cfg.max_vx = 0.65
+  act_cfg.skill2_human_cfg.max_vx = 0.65
+  act_cfg.skill1_human_cfg.max_wz = 0.80
+  act_cfg.skill2_human_cfg.max_wz = 0.80
+
+  data_types = ("rgb", "depth") if need_rgb else ("depth",)
+  cam_cfg = make_g1_head_camera_cfg(
+    name=G1_HEAD_CAM_NAME,
+    width=image_size,
+    height=image_size,
+    data_types=data_types,
+    pitch_deg=G1_HEAD_CAM_PITCH_DEG,
+    fovy=G1_HEAD_CAM_FOVY_DEG,
+  )
+  env_cfg.scene.sensors = tuple(env_cfg.scene.sensors or ()) + (cam_cfg,)
+
+  if record_video:
+    env_cfg.viewer.width = 640
+    env_cfg.viewer.height = 480
+    if cfg.video_camera_mode == "overview":
+      env_cfg.viewer.origin_type = ViewerConfig.OriginType.WORLD
+      env_cfg.viewer.lookat = (0.95, 0.05, 0.85)
+      env_cfg.viewer.distance = 3.2
+      env_cfg.viewer.elevation = -24.0
+      env_cfg.viewer.azimuth = 110.0
+    else:
+      env_cfg.viewer.origin_type = ViewerConfig.OriginType.ASSET_BODY
+      env_cfg.viewer.entity_name = "robot"
+      env_cfg.viewer.body_name = "torso_link"
+      env_cfg.viewer.distance = 2.4
+      env_cfg.viewer.elevation = -20.0
+      env_cfg.viewer.azimuth = 130.0
+
+  render_mode = "rgb_array" if record_video else None
+  return ManagerBasedRlEnv(cfg=env_cfg, device=cfg.device, render_mode=render_mode)
+
+
+@torch.no_grad()
+def _eval_mode(
+  *,
+  env: ManagerBasedRlEnv,
+  cam_sensor: CameraSensor,
+  mode: str,
+  t_s1,
+  t_s2,
+  v_s1: tuple[Skill1VisionStudent, VisionModality, int, float, float],
+  v_s2: tuple[Skill1VisionStudent, VisionModality, int, float, float],
+  seed: int,
+  device: str,
+  video_path: Path | None = None,
+  video_fps: int = 25,
+) -> dict[str, float]:
+  obs_dict, _ = env.reset(seed=seed)
+  obs_s1 = obs_dict["skill1_actor"]
+  obs_s2 = obs_dict["skill2_actor"]
+  assert isinstance(obs_s1, torch.Tensor) and isinstance(obs_s2, torch.Tensor)
+
+  action_term = env.action_manager.get_term("body_residual")
+  assert isinstance(action_term, ResidualTeleopE2EBodyAction)
+
+  num_envs = obs_s1.shape[0]
+  done_mask = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  fell_mask = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  drop_mask = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+  lift_succ = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  handoff_succ = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  enter_s2_succ = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  place_succ = torch.zeros(num_envs, dtype=torch.bool, device=device)
+  retreat_succ = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+  min_xy_err = torch.full((num_envs,), float("inf"), device=device)
+  tbl_a_cnt = torch.zeros(num_envs, device=device)
+  tbl_b_cnt = torch.zeros(num_envs, device=device)
+  step_counts = torch.zeros(num_envs, device=device)
+
+  palm_id = env.scene["robot"].site_names.index("right_palm_grasp")
+  handle_id = env.scene["basket"].site_names.index("basket_handle_center")
+  sensor_a = env.scene.sensors["robot_table_a_contact"]
+  sensor_b = env.scene.sensors["robot_table_b_contact"]
+  target_xy = torch.tensor(TABLE_B_CENTER_XY, device=device, dtype=torch.float32)
+
+  s1_net, s1_mod, _, s1_min_d, s1_max_d = v_s1
+  s2_net, s2_mod, _, s2_min_d, s2_max_d = v_s2
+  frames: list[np.ndarray] = []
+  video_stride = max(1, round(50 / max(video_fps, 1)))
+
+  for step_idx in range(env.max_episode_length):
+    is_post = action_term.is_post_handoff
+    if mode == "base":
+      actions = torch.zeros(num_envs, 29, device=device)
+    elif mode == "teacher":
+      a1 = t_s1(obs_s1)
+      a2 = t_s2(obs_s2)
+      actions = torch.where(is_post.unsqueeze(-1), a2, a1)
+    else:
+      cam_data = cam_sensor.data
+      p1, _ = split_skill1_teacher_obs(obs_s1)
+      p2, _ = split_skill2_teacher_obs(obs_s2)
+      img1 = build_vision_input(
+        modality=s1_mod,
+        rgb_bhw3=cam_data.rgb,
+        depth_bhw1=cam_data.depth,
+        min_depth_m=s1_min_d,
+        max_depth_m=s1_max_d,
+      )
+      img2 = build_vision_input(
+        modality=s2_mod,
+        rgb_bhw3=cam_data.rgb,
+        depth_bhw1=cam_data.depth,
+        min_depth_m=s2_min_d,
+        max_depth_m=s2_max_d,
+      )
+      a1 = s1_net.act(img1, p1)
+      a2 = s2_net.act(img2, p2)
+      actions = torch.where(is_post.unsqueeze(-1), a2, a1)
+
+    obs_dict, _rew, terminated, truncated, _extras = env.step(actions)
+    obs_s1 = obs_dict["skill1_actor"]
+    obs_s2 = obs_dict["skill2_actor"]
+    assert isinstance(obs_s1, torch.Tensor) and isinstance(obs_s2, torch.Tensor)
+    dones = terminated | truncated
+
+    active = ~done_mask
+    if not active.any():
+      break
+
+    robot = env.scene["robot"]
+    basket = env.scene["basket"]
+    palm_pos = robot.data.site_pos_w[:, palm_id]
+    handle_pos = basket.data.site_pos_w[:, handle_id]
+    b_pos = basket.data.root_link_pos_w
+    b_quat = basket.data.root_link_quat_w
+
+    dist_h = torch.norm(handle_pos - palm_pos, dim=-1)
+    lift_h_a = torch.clamp(b_pos[:, 2] - TABLE_A_TOP_Z, min=0.0)
+    lift_succ = lift_succ | (active & (lift_h_a >= 0.08) & (dist_h < 0.08))
+    handoff_succ = handoff_succ | (active & action_term.is_post_handoff)
+    enter_s2_succ = enter_s2_succ | (active & action_term.is_skill2)
+
+    xy_err = torch.norm(b_pos[:, :2] - target_xy.unsqueeze(0), dim=-1)
+    dz_b = b_pos[:, 2] - TABLE_B_TOP_Z
+    z_local = torch.zeros_like(b_pos)
+    z_local[:, 2] = 1.0
+    upright = quat_apply(b_quat, z_local)[:, 2]
+
+    placed_now = action_term.released & (xy_err < 0.15) & (dz_b.abs() < 0.06) & (upright > 0.85)
+    retreat_horiz = torch.norm((palm_pos - action_term.release_palm_pos_w)[:, :2], dim=-1)
+    retreated_now = placed_now & (retreat_horiz >= 0.10)
+
+    min_xy_err = torch.where(
+      active & action_term.is_skill2, torch.minimum(min_xy_err, xy_err), min_xy_err
+    )
+    place_succ = place_succ | (active & placed_now)
+    retreat_succ = retreat_succ | (active & retreated_now)
+
+    tbl_a_cnt = tbl_a_cnt + active.float() * (sensor_a.data.found > 0).any(dim=-1).float()
+    tbl_b_cnt = tbl_b_cnt + active.float() * (sensor_b.data.found > 0).any(dim=-1).float()
+    step_counts = step_counts + active.float()
+    fell_mask = fell_mask | (active & env.termination_manager.get_term("fell_over"))
+    drop_mask = drop_mask | (active & env.termination_manager.get_term("basket_dropped"))
+
+    if video_path is not None and bool(active[0].item()) and (step_idx % video_stride == 0):
+      tp_frame = env.render()
+      if tp_frame is not None and cam_sensor.data.depth is not None:
+        phase = (
+          "P0 Skill 1 (Depth)"
+          if not bool(action_term.is_post_handoff[0].item())
+          else "P1 Transit"
+          if not bool(action_term.is_skill2[0].item())
+          else "P2 Skill 2 (Depth)"
+        )
+        d0 = cam_sensor.data.depth[0, :, :, 0].detach().cpu().numpy()
+        cutoff = s2_max_d if bool(action_term.is_post_handoff[0].item()) else s1_max_d
+        frames.append(
+          _compose_side_by_side(
+            third_person=tp_frame,
+            depth_hw=d0,
+            cutoff_m=cutoff,
+            left_title=f"{mode.upper()} | t={step_idx*0.02:5.2f}s | {phase} | xy={xy_err[0].item():.3f}m",
+            right_title=f"Policy Input: Head D435i Depth 64x64 (0.15-{cutoff:.1f}m)",
+          )
+        )
+
+    done_mask = done_mask | dones
+
+  if video_path is not None and frames:
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    media.write_video(str(video_path), frames, fps=video_fps)
+    print(f"[INFO] Saved E2E Vision video ({len(frames)} frames): {video_path}")
+
+  safe_steps = step_counts.clamp(min=1.0)
+  valid_xy = torch.isfinite(min_xy_err)
+  mean_xy = float(min_xy_err[valid_xy].mean().item()) if valid_xy.any() else float("nan")
+  return {
+    "lift_succ": float(lift_succ.float().mean().item()),
+    "handoff_succ": float(handoff_succ.float().mean().item()),
+    "enter_s2_succ": float(enter_s2_succ.float().mean().item()),
+    "place_succ": float(place_succ.float().mean().item()),
+    "retreat_succ": float(retreat_succ.float().mean().item()),
+    "min_xy": mean_xy,
+    "tbl_a_cnt": float((tbl_a_cnt / safe_steps).mean().item()),
+    "tbl_b_cnt": float((tbl_b_cnt / safe_steps).mean().item()),
+    "fell": float(fell_mask.float().mean().item()),
+    "drop": float(drop_mask.float().mean().item()),
+  }
+
+
+def main(cfg: EvalE2EVisionConfig) -> None:
+  t_s1 = _load_rsl_rl_actor(cfg.skill1_teacher, obs_dim=182, action_dim=29, device=cfg.device)
+  t_s2 = _load_rsl_rl_actor(cfg.skill2_teacher, obs_dim=190, action_dim=29, device=cfg.device)
+  v_s1 = _load_vision_student(
+    cfg.skill1_vision,
+    proprio_dim=SKILL1_STUDENT_PROPRIO_DIM,
+    priv_dim=SKILL1_PRIV_DIM,
+    device=cfg.device,
+  )
+  v_s2 = _load_vision_student(
+    cfg.skill2_vision,
+    proprio_dim=SKILL2_STUDENT_PROPRIO_DIM,
+    priv_dim=SKILL2_PRIV_DIM,
+    device=cfg.device,
+  )
+
+  need_rgb = v_s1[1] in ("rgb", "rgbd") or v_s2[1] in ("rgb", "rgbd")
+  image_size = v_s1[2]
+
+  print(
+    f"\n=== E2E Vision Copilot Evaluation "
+    f"(num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, seed={cfg.seed}, "
+    f"S1={v_s1[1]}, S2={v_s2[1]}) ==="
+  )
+  header = (
+    f"{'Mode':<26} | {'LiftSuc':>7} | {'Handoff':>7} | {'EnterS2':>7} | "
+    f"{'PlaceSuc':>8} | {'RetrSuc':>7} | {'MinXY(m)':>8} | {'TblACnt':>7} | "
+    f"{'TblBCnt':>7} | {'Fell':>5} | {'Drop':>5}"
+  )
+  print(header)
+  print("-" * len(header))
+
+  modes = (
+    (("Vision Student E2E", "vision", True),)
+    if cfg.vision_only
+    else (
+      ("Base Only (Delta a = 0)", "base", False),
+      ("State Teacher E2E", "teacher", True),
+      ("Vision Student E2E", "vision", True),
+    )
+  )
+  for label, mode, enabled in modes:
+    vpath = (
+      Path(cfg.video_dir) / f"{cfg.video_prefix}_{mode}_s{cfg.seed}.mp4"
+      if cfg.record_video
+      else None
+    )
+    env = _make_e2e_vision_env(
+      cfg,
+      copilot_enabled=enabled,
+      image_size=image_size,
+      need_rgb=need_rgb,
+      record_video=cfg.record_video,
+    )
+    cam = env.scene.sensors[G1_HEAD_CAM_NAME]
+    assert isinstance(cam, CameraSensor)
+    r = _eval_mode(
+      env=env,
+      cam_sensor=cam,
+      mode=mode,
+      t_s1=t_s1,
+      t_s2=t_s2,
+      v_s1=v_s1,
+      v_s2=v_s2,
+      seed=cfg.seed,
+      device=cfg.device,
+      video_path=vpath,
+      video_fps=cfg.video_fps,
+    )
+    xy_s = f"{r['min_xy']:8.4f}" if r["min_xy"] == r["min_xy"] else "     nan"
+    print(
+      f"{label:<26} | {r['lift_succ']*100:6.1f}% | {r['handoff_succ']*100:6.1f}% | "
+      f"{r['enter_s2_succ']*100:6.1f}% | {r['place_succ']*100:7.1f}% | "
+      f"{r['retreat_succ']*100:6.1f}% | {xy_s} | {r['tbl_a_cnt']*100:6.2f}% | "
+      f"{r['tbl_b_cnt']*100:6.2f}% | {r['fell']*100:4.1f}% | {r['drop']*100:4.1f}%"
+    )
+    env.close()
+
+
+if __name__ == "__main__":
+  main(tyro.cli(EvalE2EVisionConfig))

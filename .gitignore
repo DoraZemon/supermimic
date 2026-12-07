@@ -218,3 +218,5 @@ __marimo__/
 **/logs/
 **/wandb/*
 **/artifacts/
+checkpoints/
+videos/
