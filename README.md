@@ -4,10 +4,14 @@
 
 SuperMimic trains a humanoid whole-body motion tracker with one differentiable world model, built on [mjlab](https://github.com/mujocolab/mjlab).
 
-本实验分支（`experiment/basket-v1`）聚焦 **Unitree G1 (29-DoF) + Dex3-1** 全身移动操作残差副驾（Humanoid Residual Copilot），已完成 **Stage 1 v2 对称遥操底座 → Stage 2 Skill 1（桌 A 抓取提举）& Skill 2（搬运 + 桌 B 居中放置 + 两步退手）→ E2E 端到端串联（64-env 最高 `92.2%` 全程成功率）**。
+本实验分支（`experiment/basket-v1`）聚焦 **Unitree G1 (29-DoF) + Dex3-1** 全身移动操作残差副驾（Humanoid Residual Copilot），已完成：
+1. **Stage 1 v2 对称遥操底座 → Stage 2 双技能 → E2E 端到端串联**（64-env 最高 `92.2%` 全程成功率）；
+2. **路线 B 头部第一视角纯深度视觉蒸馏（D435i `64×64` Depth-only Online DAgger）**（未见种子 `seed=123` 端到端 `82.8%`，追平上帝视角 Teacher `81.2%`）；
+3. **MorphMimic `v0.1`（`action_motion` 670D 接口）底座替换与 Stage 2 重训**（已完成纯 PyTorch 解包、ONNX 对齐验证、空地冒烟、Stage 2 双技能与 E2E 接口升级，Skill 1 v3 正在 3090 服务器 GPU 1 训练中）。
 
+- 自主开发与调参基本功手册：[指导文档.md](指导文档.md)
 - 详细中文文档：[使用指南.md](使用指南.md)
-- 最新研究进度、权重路径与 AI 跨机交接：[对话上下文.md](对话上下文.md)
+- 最新研究进度、正在解决的问题、权重路径与跨机交接：[对话上下文.md](对话上下文.md)
 
 ---
 
@@ -116,9 +120,12 @@ scp -P 4102 \
 - `SuperMimic-GenCoord-G1` — 广义坐标世界模型全身动作跟踪 / Stage 1 遥操底座
 - `SuperMimic-MaxCoord-G1` — 最大坐标表示全身动作跟踪
 - `SuperMimic-Basket-V1` — Unitree G1 + Dex3-1 定点单手果篮抓取基线（闭环 PPO）
-- `SuperMimic-Basket-Copilot-V1` — Stage 2 Skill 1：桌 A 走近（零残差）→ 双指穿拱横提手抓取提举
-- `SuperMimic-Basket-Place-Copilot-V1` — Stage 2 Skill 2：搬运转身 → 抬过桌 B 桌沿 → 居中轻放 → 两步退手
-- `eval_basket_e2e_copilot.py` — 端到端 3 阶段串联评估（Skill 1 → 走廊搬运 + 最短角右转 0.25 圈 → Skill 2）
+- `SuperMimic-Basket-Copilot-V1` — Stage 2 Skill 1（Stage 1 v2 底座）：桌 A 走近（零残差）→ 双指穿拱横提手抓取提举
+- `SuperMimic-Basket-Place-Copilot-V1` — Stage 2 Skill 2（Stage 1 v2 底座）：搬运转身 → 抬过桌 B 桌沿 → 居中轻放 → 两步退手
+- `SuperMimic-Basket-MorphMimic-Copilot-V1` — Stage 2 Skill 1（MorphMimic `v0.1` 670D `motion` 底座，含 `side_arch_entry` 侧穿引导）
+- `SuperMimic-Basket-MorphMimic-Place-Copilot-V1` — Stage 2 Skill 2（MorphMimic `v0.1` 670D `motion` 底座）
+- `eval_basket_e2e_copilot.py` / `eval_basket_e2e_morphmimic_copilot.py` — Stage 1 v2 / MorphMimic `v0.1` 端到端 3 阶段串联评估与录视频
+- `train_basket_vision_student.py` / `train_basket_place_vision_student.py` / `finetune_basket_e2e_vision.py` — 头部 D435i 第一视角纯深度视觉蒸馏（Online DAgger）与 E2E 联合微调
 
 ---
 
@@ -200,7 +207,19 @@ WANDB_MODE=disabled uv run python -u src/supermimic/scripts/train_basket_place_c
   --env.scene.num-envs 4096 \
   --agent.max-iterations 1400 \
   --agent.run-name stage1v2_1gpu \
-  --gpu-ids "[0]"
+# 4) MorphMimic v0.1 底座版 Skill 1 / Skill 2 训练与 E2E 评估（当前主线）
+WANDB_MODE=disabled uv run python -u src/supermimic/scripts/train_basket_morphmimic_copilot.py \
+  --env.actions.body-residual.morphmimic-pt-path checkpoints/morphmimic_v01/morphmimic_g1_motion.pt \
+  --env.scene.num-envs 4096 --agent.max-iterations 1400 --gpu-ids "[0]"
+
+WANDB_MODE=disabled uv run python -u src/supermimic/scripts/train_basket_morphmimic_place_copilot.py \
+  --env.actions.body-residual.morphmimic-pt-path checkpoints/morphmimic_v01/morphmimic_g1_motion.pt \
+  --env.scene.num-envs 4096 --agent.max-iterations 1400 --gpu-ids "[0]"
+
+MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=0 uv run python -u src/supermimic/scripts/eval_basket_e2e_morphmimic_copilot.py \
+  --skill1-checkpoint checkpoints/morphmimic_s1/model_1399.pt \
+  --skill2-checkpoint checkpoints/morphmimic_s2/model_1399.pt \
+  --num-envs 32 --seed 42 --record-video
 ```
 
 ### 3.3 交互式 Viser 回放（Motion Tracking / Basket V1）
