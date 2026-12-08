@@ -42,6 +42,8 @@ class ResidualMorphMimicE2EBodyActionCfg(ResidualTeleopE2EBodyActionCfg):
 
   morphmimic_pt_path: str | None = None
   """Path to unpacked ``morphmimic_g1_motion.pt`` (auto-resolves default if None)."""
+  speed_scale_range: tuple[float, float] = (1.0, 1.0)
+  """Per-env uniform randomization range ``(min, max)`` for Stage 1 motion speed."""
 
   def build(self, env: ManagerBasedRlEnv) -> ResidualMorphMimicE2EBodyAction:
     return ResidualMorphMimicE2EBodyAction(self, env)
@@ -112,9 +114,26 @@ class ResidualMorphMimicE2EBodyAction(ResidualTeleopE2EBodyAction):
       default_joint_pos=self._mm_base.default_joint_pos,
       device=self.device,
     )
+    self._env_speed_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
+
+  def _sample_speed_scale(self, env_ids: torch.Tensor | slice | None) -> None:
+    lo, hi = float(self.cfg.speed_scale_range[0]), float(self.cfg.speed_scale_range[1])
+    if env_ids is None or isinstance(env_ids, slice):
+      if hi > lo:
+        self._env_speed_scale.uniform_(lo, hi)
+      else:
+        self._env_speed_scale.fill_(lo)
+    else:
+      if hi > lo:
+        self._env_speed_scale[env_ids] = torch.empty(
+          len(env_ids), dtype=torch.float32, device=self.device
+        ).uniform_(lo, hi)
+      else:
+        self._env_speed_scale[env_ids] = lo
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     super().reset(env_ids)
+    self._sample_speed_scale(env_ids)
     if env_ids is None or isinstance(env_ids, slice):
       self._mm_hist.reset(None)
       self._mm_adapter.reset(None)
@@ -149,11 +168,14 @@ class ResidualMorphMimicE2EBodyAction(ResidualTeleopE2EBodyAction):
     pelvis_quat_w = self._entity.data.body_link_quat_w[:, self._pelvis_body_id]
     anchor_quat_w = self._entity.data.body_link_quat_w[:, self._anchor_body_id]
 
+    scaled_goal = self._human_goal.clone()
+    scaled_goal[:, :3] = scaled_goal[:, :3] * self._env_speed_scale.unsqueeze(-1)
     goal_670d = self._mm_adapter.compute(
-      goal_21d=self._human_goal,
+      goal_21d=scaled_goal,
       pelvis_pos_w=pelvis_pos_w,
       pelvis_quat_w=pelvis_quat_w,
       robot_anchor_quat_w=anchor_quat_w,
+      speed_scale=self._env_speed_scale,
     )
     # Note: super().process_actions already pushed a frame using prev_base (before zeroing)
     # because _build_stage1_obs_frame ran before self._base(...) overwrote self._base_actions.
@@ -177,6 +199,7 @@ def g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
   transit_lower_scale: float = 0.0,
   max_carry_s: float = 4.5,
   skill1_alpha_upper: float = 0.60,
+  speed_scale_range: tuple[float, float] = (1.0, 1.0),
 ) -> ManagerBasedRlEnvCfg:
   """Create E2E Skill 1 -> Transit -> Skill 2 env cfg backed by MorphMimic v0.1."""
   cfg = g1_basket_e2e_copilot_v1_env_cfg(
@@ -214,6 +237,7 @@ def g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
       palm_site_name="right_palm_grasp",
       handle_site_name="basket_handle_center",
       morphmimic_pt_path=morphmimic_pt_path,
+      speed_scale_range=speed_scale_range,
       skill1_alpha_upper=skill1_alpha_upper,
       alpha_upper=0.35,
       alpha_lower=0.10,

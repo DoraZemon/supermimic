@@ -29,6 +29,10 @@ from supermimic.tasks.basket.egocentric import (
   G1_HEAD_CAM_PITCH_DEG,
   make_g1_head_camera_cfg,
 )
+from supermimic.tasks.basket.morphmimic_copilot import (
+  ResidualMorphMimicBodyAction,
+  g1_basket_morphmimic_copilot_v1_env_cfg,
+)
 from supermimic.tasks.basket.vision_student import (
   SKILL1_PRIV_DIM,
   SKILL1_STUDENT_PROPRIO_DIM,
@@ -42,7 +46,11 @@ from supermimic.tasks.basket.vision_student import (
 @dataclass
 class TrainVisionStudentConfig:
   stage1_checkpoint_dir: str = "checkpoints/stage1_bimanual_teleop_v2"
+  morphmimic_pt_path: str | None = None
+  """If set, use frozen MorphMimic v0.1 (`motion`) base instead of Stage 1 v2."""
   teacher_checkpoint: str = "checkpoints/skill1_stage1v2_a060/model_1399.pt"
+  eval_min_lift_m: float = 0.08
+  """Lift threshold (m) used for evaluation & best-checkpoint selection."""
   modality: VisionModality = "rgbd"
   """Visual input modality: 'depth', 'rgbd', or 'rgb'."""
   image_size: int = 64
@@ -156,22 +164,32 @@ class VisionDAggerBuffer:
 
 
 def _make_skill1_vision_env(cfg: TrainVisionStudentConfig) -> ManagerBasedRlEnv:
-  env_cfg = g1_basket_copilot_v1_env_cfg(
-    play=False,
-    stage1_checkpoint_dir=cfg.stage1_checkpoint_dir,
-    copilot_enabled=True,
-    human_noise_scale=cfg.human_noise_scale,
-  )
-  env_cfg.scene.num_envs = cfg.num_envs
-  env_cfg.observations["actor"].enable_corruption = False
+  if cfg.morphmimic_pt_path:
+    env_cfg = g1_basket_morphmimic_copilot_v1_env_cfg(
+      play=False,
+      morphmimic_pt_path=cfg.morphmimic_pt_path,
+      copilot_enabled=True,
+      human_noise_scale=cfg.human_noise_scale,
+    )
+    env_cfg.scene.num_envs = cfg.num_envs
+    env_cfg.observations["actor"].enable_corruption = False
+  else:
+    env_cfg = g1_basket_copilot_v1_env_cfg(
+      play=False,
+      stage1_checkpoint_dir=cfg.stage1_checkpoint_dir,
+      copilot_enabled=True,
+      human_noise_scale=cfg.human_noise_scale,
+    )
+    env_cfg.scene.num_envs = cfg.num_envs
+    env_cfg.observations["actor"].enable_corruption = False
 
-  act_cfg = env_cfg.actions["body_residual"]
-  act_cfg.alpha_upper = cfg.alpha_upper
-  act_cfg.alpha_lower = cfg.alpha_lower
-  act_cfg.human_cfg.standoff_offset_y = cfg.standoff_offset_y
-  act_cfg.human_cfg.walk_kp_xy = cfg.walk_kp_xy
-  act_cfg.human_cfg.max_vx = cfg.max_vx
-  act_cfg.human_cfg.max_wz = cfg.max_wz
+    act_cfg = env_cfg.actions["body_residual"]
+    act_cfg.alpha_upper = cfg.alpha_upper
+    act_cfg.alpha_lower = cfg.alpha_lower
+    act_cfg.human_cfg.standoff_offset_y = cfg.standoff_offset_y
+    act_cfg.human_cfg.walk_kp_xy = cfg.walk_kp_xy
+    act_cfg.human_cfg.max_vx = cfg.max_vx
+    act_cfg.human_cfg.max_wz = cfg.max_wz
 
   if cfg.modality != "blind":
     data_types = (
@@ -231,7 +249,7 @@ def _evaluate_policy(
   assert isinstance(obs, torch.Tensor)
 
   action_term = env.action_manager.get_term("body_residual")
-  assert isinstance(action_term, ResidualTeleopBodyAction)
+  assert isinstance(action_term, (ResidualTeleopBodyAction, ResidualMorphMimicBodyAction))
 
   num_envs = cfg.num_envs
   device = cfg.device
@@ -277,7 +295,7 @@ def _evaluate_policy(
     handle_pos = env.scene["basket"].data.site_pos_w[:, handle_id]
     dist = torch.norm(handle_pos - palm_pos, dim=-1)
     lift_h = torch.clamp(env.scene["basket"].data.root_link_pos_w[:, 2] - 0.74, min=0.0)
-    succ = (lift_h >= 0.08) & (dist < 0.08)
+    succ = (lift_h >= cfg.eval_min_lift_m) & (dist < 0.08)
     in_contact = (sensor.data.found > 0).any(dim=-1).float()
 
     min_dist = torch.where(active, torch.minimum(min_dist, dist), min_dist)

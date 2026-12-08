@@ -33,7 +33,10 @@ class EvalMorphMimicE2EConfig:
   episode_length_s: float = 30.0
   seed: int = 42
   device: str = "cuda:0"
-  skill1_alpha_upper: float = 0.45
+  skill1_alpha_upper: float = 0.60
+  handoff_min_lift_m: float = 0.045
+  speed_scale_min: float = 1.0
+  speed_scale_max: float = 1.0
   transit_upper_scale: float = 0.50
   skip_base_only: bool = False
 
@@ -57,8 +60,10 @@ def _run_rollout(
     copilot_enabled=copilot_enabled,
     human_noise_scale=cfg.human_noise_scale,
     episode_length_s=cfg.episode_length_s,
+    handoff_min_lift_m=cfg.handoff_min_lift_m,
     transit_upper_scale=cfg.transit_upper_scale,
     skill1_alpha_upper=cfg.skill1_alpha_upper,
+    speed_scale_range=(cfg.speed_scale_min, cfg.speed_scale_max),
   )
   env_cfg.scene.num_envs = cfg.num_envs
 
@@ -114,6 +119,9 @@ def _run_rollout(
   tbl_a_cnt = torch.zeros(n, device=dev)
   tbl_b_cnt = torch.zeros(n, device=dev)
   res_norm_sum = torch.zeros(n, device=dev)
+  act_jerk_sum = torch.zeros(n, device=dev)
+  jnt_vel_sum = torch.zeros(n, device=dev)
+  prev_total_act: torch.Tensor | None = None
   step_counts = torch.zeros(n, device=dev)
 
   palm_id = env.scene["robot"].site_names.index("right_palm_grasp")
@@ -168,6 +176,12 @@ def _run_rollout(
     tbl_a_cnt = tbl_a_cnt + active.float() * (sensor_a.data.found > 0).any(dim=-1).float()
     tbl_b_cnt = tbl_b_cnt + active.float() * (sensor_b.data.found > 0).any(dim=-1).float()
     res_norm_sum = res_norm_sum + active.float() * torch.norm(action_term.residual_action, dim=-1)
+    tot_act = action_term.total_action
+    if prev_total_act is not None:
+      act_jerk_sum = act_jerk_sum + active.float() * torch.norm(tot_act - prev_total_act, dim=-1)
+    prev_total_act = tot_act.clone()
+    body_qd = env.scene["robot"].data.joint_vel[:, action_term._body_joint_ids]
+    jnt_vel_sum = jnt_vel_sum + active.float() * torch.norm(body_qd, dim=-1)
     step_counts = step_counts + active.float()
     fell_mask = fell_mask | (active & env.termination_manager.get_term("fell_over"))
     drop_mask = drop_mask | (active & env.termination_manager.get_term("basket_dropped"))
@@ -193,6 +207,8 @@ def _run_rollout(
     "fell": float(fell_mask.float().mean().item()),
     "drop": float(drop_mask.float().mean().item()),
     "res_norm": float((res_norm_sum / safe).mean().item()),
+    "act_jerk": float((act_jerk_sum / safe).mean().item()),
+    "jnt_vel": float((jnt_vel_sum / safe).mean().item()),
   }
 
 
@@ -200,9 +216,12 @@ def main(cfg: EvalMorphMimicE2EConfig) -> None:
   header = (
     f"{'Mode':<26} | {'LiftSuc':>7} | {'Handoff':>7} | {'EnterS2':>7} | "
     f"{'PlaceSuc':>8} | {'RetrSuc':>7} | {'MinXY(m)':>8} | {'TblACnt':>7} | "
-    f"{'TblBCnt':>7} | {'Fell':>5} | {'Drop':>5} | {'ResNorm':>7}"
+    f"{'TblBCnt':>7} | {'Fell':>5} | {'Drop':>5} | {'ResNorm':>7} | {'ActJerk':>7} | {'JntVel':>6}"
   )
-  print(f"\n=== MorphMimic v0.1 E2E Evaluation (num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, seed={cfg.seed}) ===")
+  print(
+    f"\n=== MorphMimic v0.1 E2E Evaluation (num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, "
+    f"speed=[{cfg.speed_scale_min:.2f},{cfg.speed_scale_max:.2f}], seed={cfg.seed}) ==="
+  )
   print(header)
   print("-" * len(header))
 
@@ -224,7 +243,8 @@ def main(cfg: EvalMorphMimicE2EConfig) -> None:
       f"{label:<26} | {r['lift']*100:6.1f}% | {r['ho']*100:6.1f}% | "
       f"{r['s2']*100:6.1f}% | {r['place']*100:7.1f}% | {r['retr']*100:6.1f}% | "
       f"{xy_s} | {r['ta']*100:6.2f}% | {r['tb']*100:6.2f}% | "
-      f"{r['fell']*100:4.1f}% | {r['drop']*100:4.1f}% | {r['res_norm']:7.3f}"
+      f"{r['fell']*100:4.1f}% | {r['drop']*100:4.1f}% | {r['res_norm']:7.3f} | "
+      f"{r['act_jerk']:7.3f} | {r['jnt_vel']:6.2f}"
     )
 
 

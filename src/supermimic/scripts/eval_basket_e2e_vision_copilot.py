@@ -29,6 +29,9 @@ from supermimic.tasks.basket.e2e_copilot import (
   ResidualTeleopE2EBodyAction,
   g1_basket_e2e_copilot_v1_env_cfg,
 )
+from supermimic.tasks.basket.e2e_morphmimic_copilot import (
+  g1_basket_morphmimic_e2e_copilot_v1_env_cfg,
+)
 from supermimic.tasks.basket.egocentric import (
   G1_HEAD_CAM_FOVY_DEG,
   G1_HEAD_CAM_NAME,
@@ -55,6 +58,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 @dataclass
 class EvalE2EVisionConfig:
   stage1_checkpoint_dir: str = "checkpoints/stage1_bimanual_teleop_v2"
+  morphmimic_pt_path: str | None = None
+  """If set, evaluate on frozen MorphMimic v0.1 (`motion`) base instead of Stage 1 v2."""
+  handoff_min_lift_m: float = 0.06
+  """Handoff minimum lift threshold (m); set 0.045 for MorphMimic Skill 1 v3."""
   skill1_teacher: str = "checkpoints/skill1_stage1v2_a060/model_1399.pt"
   skill2_teacher: str = "checkpoints/skill2_stage1v2/model_1399.pt"
   skill1_vision: str = "logs/vision_student/e2e_joint_depth_64px_s42/skill1_best.pt"
@@ -129,23 +136,36 @@ def _make_e2e_vision_env(
   need_rgb: bool,
   record_video: bool = False,
 ) -> ManagerBasedRlEnv:
-  env_cfg = g1_basket_e2e_copilot_v1_env_cfg(
-    stage1_checkpoint_dir=cfg.stage1_checkpoint_dir,
-    copilot_enabled=copilot_enabled,
-    human_noise_scale=cfg.human_noise_scale,
-    episode_length_s=cfg.episode_length_s,
-    transit_upper_scale=0.50,
-  )
-  env_cfg.scene.num_envs = cfg.num_envs
-  act_cfg = env_cfg.actions["body_residual"]
-  act_cfg.skill1_alpha_upper = 0.60
-  act_cfg.skill1_human_cfg.standoff_offset_y = 0.42
-  act_cfg.skill1_human_cfg.walk_kp_xy = 1.9
-  act_cfg.skill2_human_cfg.walk_kp_xy = 1.9
-  act_cfg.skill1_human_cfg.max_vx = 0.65
-  act_cfg.skill2_human_cfg.max_vx = 0.65
-  act_cfg.skill1_human_cfg.max_wz = 0.80
-  act_cfg.skill2_human_cfg.max_wz = 0.80
+  if cfg.morphmimic_pt_path:
+    env_cfg = g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
+      morphmimic_pt_path=cfg.morphmimic_pt_path,
+      copilot_enabled=copilot_enabled,
+      human_noise_scale=cfg.human_noise_scale,
+      episode_length_s=cfg.episode_length_s,
+      handoff_min_lift_m=cfg.handoff_min_lift_m,
+      transit_upper_scale=0.50,
+      skill1_alpha_upper=0.60,
+    )
+    env_cfg.scene.num_envs = cfg.num_envs
+  else:
+    env_cfg = g1_basket_e2e_copilot_v1_env_cfg(
+      stage1_checkpoint_dir=cfg.stage1_checkpoint_dir,
+      copilot_enabled=copilot_enabled,
+      human_noise_scale=cfg.human_noise_scale,
+      episode_length_s=cfg.episode_length_s,
+      handoff_min_lift_m=cfg.handoff_min_lift_m,
+      transit_upper_scale=0.50,
+    )
+    env_cfg.scene.num_envs = cfg.num_envs
+    act_cfg = env_cfg.actions["body_residual"]
+    act_cfg.skill1_alpha_upper = 0.60
+    act_cfg.skill1_human_cfg.standoff_offset_y = 0.42
+    act_cfg.skill1_human_cfg.walk_kp_xy = 1.9
+    act_cfg.skill2_human_cfg.walk_kp_xy = 1.9
+    act_cfg.skill1_human_cfg.max_vx = 0.65
+    act_cfg.skill2_human_cfg.max_vx = 0.65
+    act_cfg.skill1_human_cfg.max_wz = 0.80
+    act_cfg.skill2_human_cfg.max_wz = 0.80
 
   data_types = ("rgb", "depth") if need_rgb else ("depth",)
   cam_cfg = make_g1_head_camera_cfg(

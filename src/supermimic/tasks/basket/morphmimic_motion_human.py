@@ -365,6 +365,7 @@ class MotionCommandAdapter:
     pelvis_pos_w: torch.Tensor,
     pelvis_quat_w: torch.Tensor,
     robot_anchor_quat_w: torch.Tensor,
+    speed_scale: torch.Tensor | None = None,
   ) -> torch.Tensor:
     """Convert 21D teleop command + current robot heading -> 670D ``goal_motion``."""
     bsz = goal_21d.shape[0]
@@ -382,13 +383,25 @@ class MotionCommandAdapter:
     # Solve warm-started right-arm IK (smooth EMA for continuous reference velocity)
     q_rarm_ik = self._ik.solve(r_pos_t, r_quat_b, self._q_rarm)
     self._prev_q_rarm.copy_(self._q_rarm)
-    self._q_rarm.copy_(0.65 * self._q_rarm + 0.35 * q_rarm_ik)
+    if speed_scale is None:
+      arm_ema = 0.35
+      gait_scale = 1.0
+    else:
+      arm_ema = torch.clamp(0.35 * speed_scale, 0.08, 0.55).unsqueeze(-1)
+      gait_scale = torch.clamp(speed_scale, 0.45, 1.40)
+    self._q_rarm.copy_((1.0 - arm_ema) * self._q_rarm + arm_ema * q_rarm_ik)
     qd_rarm = torch.clamp((self._q_rarm - self._prev_q_rarm) / self.step_dt, -4.0, 4.0)
 
     # Advance gait phase proportionally to commanded speed
     speed = torch.sqrt(vx * vx + vy * vy + (0.35 * wz) ** 2)
     moving = speed > 0.03
-    omega_gait = 2.0 * math.pi * self.gait_freq_hz * torch.clamp(0.65 + 0.7 * speed, 0.65, 1.35)
+    omega_gait = (
+      2.0
+      * math.pi
+      * self.gait_freq_hz
+      * gait_scale
+      * torch.clamp(0.65 + 0.7 * speed, 0.65, 1.35)
+    )
     self._gait_phase = torch.where(
       moving,
       (self._gait_phase + omega_gait * self.step_dt) % (2.0 * math.pi),
