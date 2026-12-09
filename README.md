@@ -7,7 +7,7 @@ SuperMimic trains a humanoid whole-body motion tracker with one differentiable w
 本实验分支（`experiment/basket-v1`）聚焦 **Unitree G1 (29-DoF) + Dex3-1** 全身移动操作残差副驾（Humanoid Residual Copilot），已完成：
 1. **Stage 1 v2 对称遥操底座 → Stage 2 双技能 → E2E 端到端串联**（64-env 最高 `92.2%` 全程成功率）；
 2. **路线 B 头部第一视角纯深度视觉蒸馏（D435i `64×64` Depth-only Online DAgger）**（未见种子 `seed=123` 端到端 `82.8%`，追平上帝视角 Teacher `81.2%`）；
-3. **MorphMimic `v0.1`（`action_motion` 670D 接口）底座替换与 Stage 2 重训**（已完成纯 PyTorch 解包、ONNX 对齐验证、空地冒烟、Stage 2 双技能与 E2E 接口升级，Skill 1 v3 正在 3090 服务器 GPU 1 训练中）。
+3. **MorphMimic `v0.1` 冻结底座 + 双技能深度视觉副驾**：已完成状态 Teacher 重训、双 Student 蒸馏与 E2E 评测。2026-12-09 同轮 32 环境（`seed=42`）全程退手成功数为 Base **0/32**、Teacher **23/32**、Student **22/32**。下一步是多种子泛化评测。实验室主机请按[最新同步说明](docs/morphmimic_vision_handoff.md)分别拉代码和实验产物。
 
 - 自主开发与调参基本功手册：[指导文档.md](指导文档.md)
 - 详细中文文档：[使用指南.md](使用指南.md)
