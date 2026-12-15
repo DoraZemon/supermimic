@@ -197,7 +197,7 @@ def g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
   handoff_residual_blend_s: float = 0.30,
   transit_upper_scale: float = 0.50,
   transit_lower_scale: float = 0.0,
-  max_carry_s: float = 4.5,
+  max_carry_s: float = 5.5,
   skill1_alpha_upper: float = 0.60,
   speed_scale_range: tuple[float, float] = (1.0, 1.0),
 ) -> ManagerBasedRlEnvCfg:
@@ -219,6 +219,7 @@ def g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
   robot_cfg = get_g1_dex3_morphmimic_robot_cfg()
   robot_cfg.init_state.pos = (0.35, 0.28, 0.76)
   robot_cfg.init_state.rot = (0.7071068, 0.0, 0.0, -0.7071068)
+  cfg.sim.mujoco.ls_iterations = 40
   cfg.scene.entities["robot"] = robot_cfg
 
   old_act = cfg.actions["body_residual"]
@@ -247,6 +248,11 @@ def g1_basket_morphmimic_e2e_copilot_v1_env_cfg(
       handoff_dwell_s=handoff_dwell_s,
       handoff_goal_blend_s=handoff_goal_blend_s,
       handoff_residual_blend_s=handoff_residual_blend_s,
+      transit_target_x=1.68,
+      transit_target_y=0.50,
+      transit_entry_radius=0.24,
+      transit_fallback_min_x=1.50,
+      transit_facing_yaw_tol=0.20,
       transit_upper_scale=transit_upper_scale,
       transit_lower_scale=transit_lower_scale,
       skill1_human_cfg=old_act.skill1_human_cfg,

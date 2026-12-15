@@ -15,6 +15,8 @@ from supermimic.tasks.basket.egocentric import (
 from supermimic.tasks.basket.vision_student import (
   SKILL1_PRIV_DIM,
   SKILL1_STUDENT_PROPRIO_DIM,
+  DepthNoiseCfg,
+  DepthStream,
   Skill1VisionStudent,
   build_vision_input,
   split_skill1_teacher_obs,
@@ -77,3 +79,27 @@ def test_skill1_vision_student_shapes() -> None:
   act, priv_pred = net(x_rgbd, proprio)
   assert act.shape == (4, 29)
   assert priv_pred.shape == (4, SKILL1_PRIV_DIM)
+
+
+def test_depth_delay_resets_only_finished_worlds() -> None:
+  import torch
+
+  stream = DepthStream(DepthNoiseCfg(delay_frames=2), 'cpu', 42)
+  first = torch.ones(2, 3, 3, 1)
+  stream.frame(first)
+  stream.frame(first * 2)
+  delayed = stream.frame(first * 3, torch.tensor([True, False]))
+  torch.testing.assert_close(delayed[0], first[0] * 3)
+  torch.testing.assert_close(delayed[1], first[1])
+
+
+def test_depth_blind_range_and_seeded_noise() -> None:
+  import torch
+
+  depth = torch.tensor([0.0, float('nan'), 0.16, 0.70, 1.20]).reshape(1, 1, 5, 1)
+  cfg = DepthNoiseCfg(blind_range_m=0.18, noise_std_m=0.004)
+  first = DepthStream(cfg, 'cpu', 123).frame(depth)
+  second = DepthStream(cfg, 'cpu', 123).frame(depth)
+  torch.testing.assert_close(first, second)
+  assert first.flatten()[:3].count_nonzero() == 0
+  assert not torch.equal(first.flatten()[3:], depth.flatten()[3:])

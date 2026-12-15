@@ -8,6 +8,7 @@ proprioception, human teleop command, Stage 1 base action, gripper state, and la
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
@@ -71,6 +72,56 @@ def preprocess_depth(
 def preprocess_rgb(rgb_bhw3: torch.Tensor) -> torch.Tensor:
   """Normalize ``uint8`` RGB ``(B, H, W, 3)`` to ``(B, 3, H, W)`` float in ``[0, 1]``."""
   return rgb_bhw3.permute(0, 3, 1, 2).float() / 255.0
+
+
+@dataclass(frozen=True)
+class DepthNoiseCfg:
+  """Synthetic depth stress settings in sensor units (not a measured calibration)."""
+
+  noise_std_m: float = 0.0
+  hole_prob: float = 0.0
+  edge_hole_prob: float = 0.0
+  blind_range_m: float = 0.0
+  delay_frames: int = 0
+
+  def __post_init__(self):
+    if self.delay_frames not in (0, 1, 2):
+      raise ValueError("delay_frames must be 0, 1 or 2")
+    if min(self.noise_std_m, self.blind_range_m) < 0 or not (
+      0 <= self.hole_prob <= 1 and 0 <= self.edge_hole_prob <= 1
+    ):
+      raise ValueError("Invalid depth noise configuration")
+
+
+class DepthStream:
+  """Corrupt raw metric frames once, before both skills normalize the same image."""
+
+  def __init__(self, cfg: DepthNoiseCfg, device: str, seed: int):
+    self.cfg = cfg
+    self.rng = torch.Generator(device=device).manual_seed(seed)
+    self.history: list[torch.Tensor] = []
+
+  def frame(self, depth: torch.Tensor, reset: torch.Tensor | None = None) -> torch.Tensor:
+    cfg = self.cfg
+    valid = torch.isfinite(depth) & (depth > max(cfg.blind_range_m, 0.0001))
+    if cfg.edge_hole_prob:
+      edge = torch.zeros_like(valid)
+      edge[:, 1:] |= (depth[:, 1:] - depth[:, :-1]).abs() > 0.05
+      edge[:, :, 1:] |= (depth[:, :, 1:] - depth[:, :, :-1]).abs() > 0.05
+      valid &= ~(edge & (torch.rand(depth.shape, device=depth.device, generator=self.rng) < cfg.edge_hole_prob))
+    if cfg.hole_prob:
+      valid &= torch.rand(depth.shape, device=depth.device, generator=self.rng) >= cfg.hole_prob
+    if cfg.noise_std_m:
+      depth = depth + cfg.noise_std_m * torch.randn(depth.shape, device=depth.device, generator=self.rng)
+    frame = torch.where(valid, depth, 0.0)
+    if not cfg.delay_frames:
+      return frame
+    if not self.history:
+      self.history = [frame.clone() for _ in range(cfg.delay_frames)]
+    elif reset is not None:
+      self.history = [torch.where(reset[:, None, None, None], frame, past) for past in self.history]
+    self.history.append(frame)
+    return self.history.pop(0)
 
 
 def build_vision_input(

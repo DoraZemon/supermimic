@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from mjlab.envs.mdp import dr
 from mjlab.managers.action_manager import ActionTerm, ActionTermCfg
+from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
@@ -23,6 +25,23 @@ TABLE_B_TOP_Z: float = 0.61
 TABLE_B_CENTER_XY: tuple[float, float] = (1.50, -0.24)
 _DEFAULT_ROBOT_CFG = SceneEntityCfg("robot")
 _DEFAULT_BASKET_CFG = SceneEntityCfg("basket")
+
+
+def add_basket_scene_variation(env_cfg) -> None:
+  """Broaden horizontal starts and vary tabletop sliding friction at reset."""
+  for table in ('table_a', 'table_b'):
+    env_cfg.events[f'{table}_friction'] = EventTermCfg(
+      func=dr.geom_friction, mode='reset', params={
+        'asset_cfg': SceneEntityCfg(table, geom_names=(f'{table}_top',)),
+        'ranges': (0.8, 1.2), 'operation': 'scale',
+      },
+    )
+  # Move the carrier in Skill 2 so that the reset grasp stays intact.
+  event = 'reset_basket' if 'reset_basket' in env_cfg.events else 'reset_robot_base'
+  pose = env_cfg.events[event].params['pose_range']
+  for axis in ('x', 'y'):
+    low, high = pose[axis]
+    pose[axis] = (low - 0.015, high + 0.015)
 
 
 # ---------------------------------------------------------------------------

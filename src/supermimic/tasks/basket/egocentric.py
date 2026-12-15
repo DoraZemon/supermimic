@@ -17,14 +17,41 @@ from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+import torch
+from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
 from mjlab.sensor import CameraSensorCfg
 from mjlab.sensor.camera_sensor import CameraDataType
+from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
 
 G1_HEAD_CAM_NAME: str = "head_d435i"
 G1_HEAD_CAM_PARENT_BODY: str = "robot/torso_link"
 G1_HEAD_CAM_POS: tuple[float, float, float] = (0.090, 0.0, 0.43)
 G1_HEAD_CAM_PITCH_DEG: float = 47.6
 G1_HEAD_CAM_FOVY_DEG: float = 58.0
+
+
+@requires_model_fields('cam_pos', 'cam_quat')
+def jitter_head_mount(env, env_ids, position_m: float, angle_deg: float) -> None:
+  if env_ids is None:
+    env_ids = torch.arange(env.num_envs, device=env.device)
+  cam = env.scene.sensors[G1_HEAD_CAM_NAME].camera_idx
+  n = len(env_ids)
+  xyz = torch.empty(n, 3, device=env.device).uniform_(-position_m, position_m)
+  angle = math.radians(angle_deg)
+  rpy = torch.empty_like(xyz).uniform_(-angle, angle)
+  env.sim.model.cam_pos[env_ids, cam] = env.sim.get_default_field('cam_pos')[cam] + xyz
+  q = env.sim.get_default_field('cam_quat')[cam].expand(n, 4)
+  env.sim.model.cam_quat[env_ids, cam] = quat_mul(q, quat_from_euler_xyz(*rpy.unbind(-1)))
+
+
+def add_mount_jitter(env_cfg, position_m: float, angle_deg: float) -> None:
+  if position_m < 0 or angle_deg < 0:
+    raise ValueError('Mount perturbation limits must be nonnegative')
+  if position_m or angle_deg:
+    env_cfg.events['camera_mount'] = EventTermCfg(
+      func=jitter_head_mount, mode='reset',
+      params={'position_m': position_m, 'angle_deg': angle_deg},
+    )
 
 
 def _rotmat_to_quat_wxyz(r: np.ndarray) -> tuple[float, float, float, float]:

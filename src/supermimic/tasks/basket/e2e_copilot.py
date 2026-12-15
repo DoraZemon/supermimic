@@ -158,6 +158,10 @@ class ResidualTeleopE2EBodyActionCfg(ActionTermCfg):
   """Corridor waypoint Y (m) keeping pelvis safely clear of Table A & Table B."""
   transit_entry_radius: float = 0.30
   """Distance (m) to transit waypoint that activates Phase 2 (Skill 2)."""
+  transit_fallback_min_x: float = 1.42
+  """Fallback pelvis X (m) corridor threshold to trigger Table B pre-turn."""
+  transit_facing_yaw_tol: float = 0.30
+  """Half-width yaw tolerance (rad) around -pi/2 before braking into Skill 2."""
   transit_upper_scale: float = 1.0
   """Upper-body hold scale (of Skill 1's learned lift residual) during Phase 1 transit."""
   transit_lower_scale: float = 0.0
@@ -623,10 +627,11 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
 
       dist_tr = torch.norm(pelvis_xy - self._transit_target_xy.unsqueeze(0), dim=-1)
       reached_xy = (dist_tr <= self.cfg.transit_entry_radius) | (
-        (pelvis_xy[:, 0] >= 1.42) & (pelvis_xy[:, 1] >= 0.30)
+        (pelvis_xy[:, 0] >= self.cfg.transit_fallback_min_x) & (pelvis_xy[:, 1] >= 0.30)
       )
       self._transit_arrived_b = self._transit_arrived_b | (in_tr & reached_xy)
-      facing_table_b = (cur_yaw <= -1.25) & (cur_yaw >= -1.85)
+      target_yaw_b = -0.5 * torch.pi
+      facing_table_b = (cur_yaw - target_yaw_b).abs() <= self.cfg.transit_facing_yaw_tol
       self._transit_braking = self._transit_braking | (
         in_tr & self._transit_arrived_b & facing_table_b
       )

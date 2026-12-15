@@ -26,9 +26,14 @@ from supermimic.tasks.basket.egocentric import (
   G1_HEAD_CAM_FOVY_DEG,
   G1_HEAD_CAM_NAME,
   G1_HEAD_CAM_PITCH_DEG,
+  add_mount_jitter,
   make_g1_head_camera_cfg,
 )
-from supermimic.tasks.basket.mdp import TABLE_B_CENTER_XY, TABLE_B_TOP_Z
+from supermimic.tasks.basket.mdp import (
+  TABLE_B_CENTER_XY,
+  TABLE_B_TOP_Z,
+  add_basket_scene_variation,
+)
 from supermimic.tasks.basket.morphmimic_copilot import (
   ResidualMorphMimicPlaceBodyAction,
   g1_basket_morphmimic_place_copilot_v1_env_cfg,
@@ -40,6 +45,8 @@ from supermimic.tasks.basket.place_copilot_env_cfg import (
 from supermimic.tasks.basket.vision_student import (
   SKILL2_PRIV_DIM,
   SKILL2_STUDENT_PROPRIO_DIM,
+  DepthNoiseCfg,
+  DepthStream,
   Skill1VisionStudent,
   VisionModality,
   build_vision_input,
@@ -58,6 +65,11 @@ class TrainPlaceVisionStudentConfig:
   image_size: int = 64
   min_depth_m: float = 0.15
   max_depth_m: float = 1.80
+  # Sim2Real depth augmentation used during DAgger rollouts only.
+  depth_noise: DepthNoiseCfg = DepthNoiseCfg()
+  mount_position_m: float = 0.0
+  mount_angle_deg: float = 0.0
+  scene_variation: bool = False
   cam_pitch_deg: float = G1_HEAD_CAM_PITCH_DEG
   cam_fovy_deg: float = G1_HEAD_CAM_FOVY_DEG
 
@@ -134,11 +146,15 @@ def _make_skill2_vision_env(cfg: TrainPlaceVisionStudentConfig) -> ManagerBasedR
       fovy=cfg.cam_fovy_deg,
     )
     env_cfg.scene.sensors = tuple(env_cfg.scene.sensors or ()) + (cam_cfg,)
+    add_mount_jitter(env_cfg, cfg.mount_position_m, cfg.mount_angle_deg)
+  if cfg.scene_variation:
+    add_basket_scene_variation(env_cfg)
   return ManagerBasedRlEnv(cfg=env_cfg, device=cfg.device)
 
 
 def _get_vision_tensor(
-  cam_sensor: CameraSensor | None, cfg: TrainPlaceVisionStudentConfig
+  cam_sensor: CameraSensor | None, cfg: TrainPlaceVisionStudentConfig,
+  stream: DepthStream | None = None, reset: torch.Tensor | None = None,
 ) -> torch.Tensor:
   if cfg.modality == "blind":
     return torch.zeros(
@@ -151,7 +167,7 @@ def _get_vision_tensor(
   return build_vision_input(
     modality=cfg.modality,
     rgb_bhw3=cam_data.rgb,
-    depth_bhw1=cam_data.depth,
+    depth_bhw1=stream.frame(cam_data.depth, reset) if stream and cam_data.depth is not None else cam_data.depth,
     min_depth_m=cfg.min_depth_m,
     max_depth_m=cfg.max_depth_m,
   )
@@ -311,6 +327,8 @@ def main(cfg: TrainPlaceVisionStudentConfig) -> None:
   )
 
   obs_dict, _ = env.reset(seed=cfg.seed + 100)
+  stream = DepthStream(cfg.depth_noise, cfg.device, cfg.seed) if cfg.depth_noise != DepthNoiseCfg() else None
+  reset = None
   obs = obs_dict["actor"]
   assert isinstance(obs, torch.Tensor)
 
@@ -325,7 +343,7 @@ def main(cfg: TrainPlaceVisionStudentConfig) -> None:
     with torch.no_grad():
       for _ in range(cfg.rollout_steps):
         proprio, priv_gt = split_skill2_teacher_obs(obs)
-        img = _get_vision_tensor(cam_sensor, cfg)
+        img = _get_vision_tensor(cam_sensor, cfg, stream, reset)
         a_teacher = teacher_fn(obs)
 
         student.proprio_norm.update(proprio)
@@ -341,6 +359,7 @@ def main(cfg: TrainPlaceVisionStudentConfig) -> None:
           exec_action = torch.where(use_teacher, a_teacher, a_student)
 
         obs_dict, _rew, _term, _trunc, _extras = env.step(exec_action)
+        reset = _term | _trunc
         obs = obs_dict["actor"]
         assert isinstance(obs, torch.Tensor)
 
@@ -409,6 +428,8 @@ def main(cfg: TrainPlaceVisionStudentConfig) -> None:
         torch.save(ckpt, out_dir / "best.pt")
 
       obs_dict, _ = env.reset(seed=cfg.seed + 100 + r)
+      if stream:
+        stream.history.clear()
       obs = obs_dict["actor"]
       assert isinstance(obs, torch.Tensor)
 

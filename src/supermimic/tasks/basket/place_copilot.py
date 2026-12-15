@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -115,6 +116,8 @@ class SyntheticPlaceHumanCfg:
   vel_ramp_in_s: float = 0.6
   vel_ema_alpha: float = 0.15
   arrive_blend_s: float = 0.6
+  min_approach_decel: float = 0.0
+  """Minimum decel floor while outside arrival_radius to avoid base gait deadzone."""
 
   # Placement descent timing & heights
   preplace_settle_s: float = 0.5
@@ -353,7 +356,7 @@ class SyntheticPlaceHumanOperator:
 
     ramp_in = torch.clamp(self._elapsed_s / max(self.cfg.vel_ramp_in_s, 1e-3), 0.0, 1.0)
     decel = torch.clamp(
-      (dist_xy - self.cfg.arrival_radius) / 0.25, 0.0, 1.0
+      (dist_xy - self.cfg.arrival_radius) / 0.25, self.cfg.min_approach_decel, 1.0
     )
     # Slow forward translation when facing far away so turning stays smooth
     turn_scale = torch.clamp(1.0 - (yaw_err.abs() - 0.45) / 1.0, 0.25, 1.0)
@@ -562,6 +565,7 @@ class AutoReleaseLatchController:
     self._latched = torch.ones(num_envs, dtype=torch.bool, device=self.device)
     self._released = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
     self._stable_s = torch.zeros(num_envs, device=self.device)
+    self.observe_touchdown: Callable[..., None] | None = None
     self._time_since_release = torch.zeros(num_envs, device=self.device)
     self._gripper_cmd = torch.ones(num_envs, 1, device=self.device)
 
@@ -635,15 +639,15 @@ class AutoReleaseLatchController:
     lin_speed = torch.norm(basket_lin_vel_w, dim=-1)
     ang_speed = torch.norm(basket_ang_vel_w, dim=-1)
 
-    stable_now = (
-      (~self._released)
-      & (xy_err < self.cfg.release_xy_tol)
-      & (dz >= -0.015)
+    centered = xy_err < self.cfg.release_xy_tol
+    touchdown_pose = (
+      centered & (dz >= -0.015)
       & (dz <= self.cfg.release_z_tol)
       & (upright > self.cfg.release_min_upright)
-      & (lin_speed < self.cfg.release_max_lin_vel)
-      & (ang_speed < self.cfg.release_max_ang_vel)
     )
+    slow_linear = lin_speed < self.cfg.release_max_lin_vel
+    slow_angular = ang_speed < self.cfg.release_max_ang_vel
+    stable_now = (~self._released) & touchdown_pose & slow_linear & slow_angular
     self._stable_s = torch.where(
       stable_now, self._stable_s + self.step_dt, torch.zeros_like(self._stable_s)
     )
@@ -651,6 +655,18 @@ class AutoReleaseLatchController:
     newly_released = (~self._released) & (
       self._stable_s >= self.cfg.release_dwell_s - 1e-6
     )
+    if self.observe_touchdown is not None:
+      self.observe_touchdown(
+        xy_err,
+        dz,
+        upright,
+        touchdown_pose,
+        centered,
+        slow_linear,
+        slow_angular,
+        self._stable_s,
+        newly_released,
+      )
     if newly_released.any():
       # Horizontal arch-opening axis (±X in basket frame, perpendicular to Y handle bar).
       x_local = torch.zeros_like(basket_pos_w)

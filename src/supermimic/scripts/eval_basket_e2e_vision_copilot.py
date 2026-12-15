@@ -8,6 +8,7 @@ Compares on identical seeds:
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,14 +37,22 @@ from supermimic.tasks.basket.egocentric import (
   G1_HEAD_CAM_FOVY_DEG,
   G1_HEAD_CAM_NAME,
   G1_HEAD_CAM_PITCH_DEG,
+  add_mount_jitter,
   make_g1_head_camera_cfg,
 )
-from supermimic.tasks.basket.mdp import TABLE_A_TOP_Z, TABLE_B_CENTER_XY, TABLE_B_TOP_Z
+from supermimic.tasks.basket.mdp import (
+  TABLE_A_TOP_Z,
+  TABLE_B_CENTER_XY,
+  TABLE_B_TOP_Z,
+  add_basket_scene_variation,
+)
 from supermimic.tasks.basket.vision_student import (
   SKILL1_PRIV_DIM,
   SKILL1_STUDENT_PROPRIO_DIM,
   SKILL2_PRIV_DIM,
   SKILL2_STUDENT_PROPRIO_DIM,
+  DepthNoiseCfg,
+  DepthStream,
   Skill1VisionStudent,
   VisionModality,
   build_vision_input,
@@ -73,6 +82,13 @@ class EvalE2EVisionConfig:
   seed: int = 42
   device: str = "cuda:0"
   vision_only: bool = False
+  include_hybrid_s2_teacher: bool = False
+  """Also evaluate S1 Vision + S2 State Teacher to isolate Skill 2 vision gap."""
+  depth_noise: DepthNoiseCfg = DepthNoiseCfg()
+  mount_position_m: float = 0.0
+  mount_angle_deg: float = 0.0
+  scene_variation: bool = False
+  diagnostics_dir: Path | None = None
   record_video: bool = False
   video_dir: str = "videos/vision_e2e"
   video_prefix: str = "basket_e2e_vision_depth"
@@ -177,6 +193,9 @@ def _make_e2e_vision_env(
     fovy=G1_HEAD_CAM_FOVY_DEG,
   )
   env_cfg.scene.sensors = tuple(env_cfg.scene.sensors or ()) + (cam_cfg,)
+  add_mount_jitter(env_cfg, cfg.mount_position_m, cfg.mount_angle_deg)
+  if cfg.scene_variation:
+    add_basket_scene_variation(env_cfg)
 
   if record_video:
     env_cfg.viewer.width = 640
@@ -213,6 +232,8 @@ def _eval_mode(
   device: str,
   video_path: Path | None = None,
   video_fps: int = 25,
+  depth_noise: DepthNoiseCfg | None = None,
+  diagnostics_dir: Path | None = None,
 ) -> dict[str, float]:
   obs_dict, _ = env.reset(seed=seed)
   obs_s1 = obs_dict["skill1_actor"]
@@ -248,6 +269,73 @@ def _eval_mode(
   s2_net, s2_mod, _, s2_min_d, s2_max_d = v_s2
   frames: list[np.ndarray] = []
   video_stride = max(1, round(50 / max(video_fps, 1)))
+  stream = DepthStream(depth_noise, device, seed) if depth_noise and depth_noise != DepthNoiseCfg() else None
+  dones = None
+  fields = ('entry_s', 'entry_dx_m', 'entry_dy_m', 'entry_dz_m', 'contact_s', 'release_s', 'release_xy_m')
+  events = {k: torch.full((num_envs,), float('nan'), device=device) for k in fields} if diagnostics_dir else {}
+  if events:
+    events['max_retreat_xy_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['retreat_s'] = torch.full_like(events['release_s'], float('nan'))
+    events['min_s2_xy_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['at_min_xy_dz_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['at_min_xy_upright'] = torch.full_like(events['release_s'], float('nan'))
+    events['min_centered_dz_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['max_centered_upright'] = torch.full_like(events['release_s'], float('nan'))
+    events['max_stable_s'] = torch.zeros_like(events['release_s'])
+    for key in (
+      'centered',
+      'centered_z_ok',
+      'centered_upright_ok',
+      'touchdown_pose',
+      'pose_slow_linear',
+      'pose_slow_angular',
+      'latch_fired',
+    ):
+      events[key] = torch.zeros_like(done_mask)
+    s2_diag_steps = torch.zeros(num_envs, device=device)
+    s2_tbl_err_sum = torch.zeros(num_envs, device=device)
+    s2_b2t_xy_err_sum = torch.zeros(num_envs, device=device)
+    s2_dz_err_sum = torch.zeros(num_envs, device=device)
+    s2_act_mse_sum = torch.zeros(num_envs, device=device)
+    step_min_xy = torch.full((num_envs,), float('inf'), device=device)
+    events['at_min_xy_b2t_xy_err_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['at_min_xy_dz_err_m'] = torch.full_like(events['release_s'], float('nan'))
+    events['at_min_xy_act_mse'] = torch.full_like(events['release_s'], float('nan'))
+
+    def observe_touchdown(
+      xy_err, dz, upright, pose, centered, slow_linear, slow_angular, dwell, fired
+    ):
+      active_s2 = ~done_mask & action_term.is_skill2 & ~action_term.released
+      closer = active_s2 & (events['min_s2_xy_m'].isnan() | (xy_err < events['min_s2_xy_m']))
+      events['min_s2_xy_m'] = torch.where(closer, xy_err, events['min_s2_xy_m'])
+      events['at_min_xy_dz_m'] = torch.where(closer, dz, events['at_min_xy_dz_m'])
+      events['at_min_xy_upright'] = torch.where(closer, upright, events['at_min_xy_upright'])
+      in_c = active_s2 & centered
+      events['min_centered_dz_m'] = torch.where(
+        in_c, torch.fmin(events['min_centered_dz_m'], dz), events['min_centered_dz_m']
+      )
+      events['max_centered_upright'] = torch.where(
+        in_c,
+        torch.fmax(events['max_centered_upright'], upright),
+        events['max_centered_upright'],
+      )
+      events['max_stable_s'] = torch.where(
+        active_s2, torch.maximum(events['max_stable_s'], dwell), events['max_stable_s']
+      )
+      z_ok = (dz >= -0.015) & (dz <= action_term._release.cfg.release_z_tol)
+      u_ok = upright > action_term._release.cfg.release_min_upright
+      for key, mask in (
+        ('centered', centered),
+        ('centered_z_ok', centered & z_ok),
+        ('centered_upright_ok', centered & u_ok),
+        ('touchdown_pose', pose),
+        ('pose_slow_linear', pose & slow_linear),
+        ('pose_slow_angular', pose & slow_angular),
+        ('latch_fired', fired),
+      ):
+        events[key] |= active_s2 & mask
+
+    action_term._release.observe_touchdown = observe_touchdown
 
   for step_idx in range(env.max_episode_length):
     is_post = action_term.is_post_handoff
@@ -257,26 +345,71 @@ def _eval_mode(
       a1 = t_s1(obs_s1)
       a2 = t_s2(obs_s2)
       actions = torch.where(is_post.unsqueeze(-1), a2, a1)
-    else:
+    elif mode == "s1_vision_s2_teacher":
       cam_data = cam_sensor.data
+      depth = stream.frame(cam_data.depth, dones) if stream and cam_data.depth is not None else cam_data.depth
       p1, _ = split_skill1_teacher_obs(obs_s1)
-      p2, _ = split_skill2_teacher_obs(obs_s2)
       img1 = build_vision_input(
         modality=s1_mod,
         rgb_bhw3=cam_data.rgb,
-        depth_bhw1=cam_data.depth,
+        depth_bhw1=depth,
+        min_depth_m=s1_min_d,
+        max_depth_m=s1_max_d,
+      )
+      a1 = s1_net.act(img1, p1)
+      a2 = t_s2(obs_s2)
+      actions = torch.where(is_post.unsqueeze(-1), a2, a1)
+    else:
+      cam_data = cam_sensor.data
+      depth = stream.frame(cam_data.depth, dones) if stream and cam_data.depth is not None else cam_data.depth
+      p1, _ = split_skill1_teacher_obs(obs_s1)
+      p2, priv2_gt = split_skill2_teacher_obs(obs_s2)
+      img1 = build_vision_input(
+        modality=s1_mod,
+        rgb_bhw3=cam_data.rgb,
+        depth_bhw1=depth,
         min_depth_m=s1_min_d,
         max_depth_m=s1_max_d,
       )
       img2 = build_vision_input(
         modality=s2_mod,
         rgb_bhw3=cam_data.rgb,
-        depth_bhw1=cam_data.depth,
+        depth_bhw1=depth,
         min_depth_m=s2_min_d,
         max_depth_m=s2_max_d,
       )
       a1 = s1_net.act(img1, p1)
-      a2 = s2_net.act(img2, p2)
+      if events:
+        a2, priv2_pred = s2_net(img2, p2)
+        in_s2_pre = (~done_mask) & action_term.is_skill2 & (~action_term.released)
+        if in_s2_pre.any():
+          a2_teacher = t_s2(obs_s2)
+          tbl_err = torch.norm(priv2_pred[:, 6:9] - priv2_gt[:, 6:9], dim=-1)
+          b2t_xy_err = torch.norm(priv2_pred[:, 9:11] - priv2_gt[:, 9:11], dim=-1)
+          dz_err = (priv2_pred[:, 12] - priv2_gt[:, 12]).abs()
+          act_mse = ((a2 - a2_teacher) ** 2).mean(dim=-1)
+          s2_diag_steps = s2_diag_steps + in_s2_pre.float()
+          s2_tbl_err_sum = s2_tbl_err_sum + in_s2_pre.float() * tbl_err
+          s2_b2t_xy_err_sum = s2_b2t_xy_err_sum + in_s2_pre.float() * b2t_xy_err
+          s2_dz_err_sum = s2_dz_err_sum + in_s2_pre.float() * dz_err
+          s2_act_mse_sum = s2_act_mse_sum + in_s2_pre.float() * act_mse
+          cur_xy = torch.norm(
+            env.scene["basket"].data.root_link_pos_w[:, :2] - target_xy.unsqueeze(0),
+            dim=-1,
+          )
+          closer_step = in_s2_pre & (cur_xy < step_min_xy)
+          step_min_xy = torch.where(closer_step, cur_xy, step_min_xy)
+          events['at_min_xy_b2t_xy_err_m'] = torch.where(
+            closer_step, b2t_xy_err, events['at_min_xy_b2t_xy_err_m']
+          )
+          events['at_min_xy_dz_err_m'] = torch.where(
+            closer_step, dz_err, events['at_min_xy_dz_err_m']
+          )
+          events['at_min_xy_act_mse'] = torch.where(
+            closer_step, act_mse, events['at_min_xy_act_mse']
+          )
+      else:
+        a2 = s2_net.act(img2, p2)
       actions = torch.where(is_post.unsqueeze(-1), a2, a1)
 
     obs_dict, _rew, terminated, truncated, _extras = env.step(actions)
@@ -304,6 +437,18 @@ def _eval_mode(
 
     xy_err = torch.norm(b_pos[:, :2] - target_xy.unsqueeze(0), dim=-1)
     dz_b = b_pos[:, 2] - TABLE_B_TOP_Z
+    if events:
+      valid = active & ~dones  # auto-reset worlds already contain next-episode poses
+      entry = valid & action_term.is_skill2 & events['entry_s'].isnan()
+      contact = valid & (sensor_b.data.found > 0).any(dim=-1) & events['contact_s'].isnan()
+      release = valid & action_term.released & events['release_s'].isnan()
+      t = (step_idx + 1) * env.step_dt
+      for key, mask, value in (
+        ('entry_s', entry, t), ('entry_dx_m', entry, b_pos[:, 0] - target_xy[0]),
+        ('entry_dy_m', entry, b_pos[:, 1] - target_xy[1]), ('entry_dz_m', entry, dz_b),
+        ('contact_s', contact, t), ('release_s', release, t), ('release_xy_m', release, xy_err),
+      ):
+        events[key] = torch.where(mask, value, events[key])
     z_local = torch.zeros_like(b_pos)
     z_local[:, 2] = 1.0
     upright = quat_apply(b_quat, z_local)[:, 2]
@@ -311,6 +456,11 @@ def _eval_mode(
     placed_now = action_term.released & (xy_err < 0.15) & (dz_b.abs() < 0.06) & (upright > 0.85)
     retreat_horiz = torch.norm((palm_pos - action_term.release_palm_pos_w)[:, :2], dim=-1)
     retreated_now = placed_now & (retreat_horiz >= 0.10)
+    if events:
+      events['max_retreat_xy_m'] = torch.where(
+        valid & action_term.released, torch.fmax(events['max_retreat_xy_m'], retreat_horiz), events['max_retreat_xy_m']
+      )
+      events['retreat_s'] = torch.where(valid & retreated_now & events['retreat_s'].isnan(), t, events['retreat_s'])
 
     min_xy_err = torch.where(
       active & action_term.is_skill2, torch.minimum(min_xy_err, xy_err), min_xy_err
@@ -334,7 +484,8 @@ def _eval_mode(
           if not bool(action_term.is_skill2[0].item())
           else "P2 Skill 2 (Depth)"
         )
-        d0 = cam_sensor.data.depth[0, :, :, 0].detach().cpu().numpy()
+        displayed_depth = depth if mode == 'vision' else cam_sensor.data.depth
+        d0 = displayed_depth[0, :, :, 0].detach().cpu().numpy()
         cutoff = s2_max_d if bool(action_term.is_post_handoff[0].item()) else s1_max_d
         frames.append(
           _compose_side_by_side(
@@ -354,6 +505,24 @@ def _eval_mode(
     print(f"[INFO] Saved E2E Vision video ({len(frames)} frames): {video_path}")
 
   safe_steps = step_counts.clamp(min=1.0)
+  if diagnostics_dir:
+    action_term._release.observe_touchdown = None
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
+    has_s2_diag = s2_diag_steps > 0
+    nan_vec = torch.full((num_envs,), float('nan'), device=device)
+    events['s2_steps'] = s2_diag_steps
+    events['s2_tbl_err_m'] = torch.where(has_s2_diag, s2_tbl_err_sum / s2_diag_steps.clamp(min=1.0), nan_vec)
+    events['s2_b2t_xy_err_m'] = torch.where(
+      has_s2_diag, s2_b2t_xy_err_sum / s2_diag_steps.clamp(min=1.0), nan_vec
+    )
+    events['s2_dz_err_m'] = torch.where(has_s2_diag, s2_dz_err_sum / s2_diag_steps.clamp(min=1.0), nan_vec)
+    events['s2_act_mse'] = torch.where(has_s2_diag, s2_act_mse_sum / s2_diag_steps.clamp(min=1.0), nan_vec)
+    events.update(placed=place_succ, retreated=retreat_succ, dropped=drop_mask)
+    with (diagnostics_dir / f'{mode}_s{seed}.csv').open('w', newline='') as f:
+      writer = csv.writer(f)
+      writer.writerow(['env', *events])
+      for i, row in enumerate(zip(*(v.tolist() for v in events.values()), strict=True)):
+        writer.writerow([i, *row])
   valid_xy = torch.isfinite(min_xy_err)
   mean_xy = float(min_xy_err[valid_xy].mean().item()) if valid_xy.any() else float("nan")
   return {
@@ -402,15 +571,17 @@ def main(cfg: EvalE2EVisionConfig) -> None:
   print(header)
   print("-" * len(header))
 
-  modes = (
-    (("Vision Student E2E", "vision", True),)
+  modes: list[tuple[str, str, bool]] = (
+    [("Vision Student E2E", "vision", True)]
     if cfg.vision_only
-    else (
+    else [
       ("Base Only (Delta a = 0)", "base", False),
       ("State Teacher E2E", "teacher", True),
       ("Vision Student E2E", "vision", True),
-    )
+    ]
   )
+  if cfg.include_hybrid_s2_teacher:
+    modes.append(("S1 Vision + S2 Teacher", "s1_vision_s2_teacher", True))
   for label, mode, enabled in modes:
     vpath = (
       Path(cfg.video_dir) / f"{cfg.video_prefix}_{mode}_s{cfg.seed}.mp4"
@@ -438,6 +609,8 @@ def main(cfg: EvalE2EVisionConfig) -> None:
       device=cfg.device,
       video_path=vpath,
       video_fps=cfg.video_fps,
+      depth_noise=cfg.depth_noise,
+      diagnostics_dir=cfg.diagnostics_dir,
     )
     xy_s = f"{r['min_xy']:8.4f}" if r["min_xy"] == r["min_xy"] else "     nan"
     print(
