@@ -103,3 +103,21 @@ def test_depth_blind_range_and_seeded_noise() -> None:
   torch.testing.assert_close(first, second)
   assert first.flatten()[:3].count_nonzero() == 0
   assert not torch.equal(first.flatten()[3:], depth.flatten()[3:])
+
+
+def test_vision_quat_from_handle_axis_preserves_handle_and_upright() -> None:
+  import torch
+  from mjlab.utils.lab_api.math import quat_apply
+
+  from supermimic.tasks.basket.e2e_copilot import _vision_quat_from_handle_axis
+
+  palm_q = torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+  # First: horizontal handle along +Y (upright=1.0); second: tilted 30 deg toward +Z (upright=cos 30 deg).
+  axis = torch.tensor([[0.0, 1.0, 0.0], [0.0, math.cos(math.pi / 6), math.sin(math.pi / 6)]])
+  q_hat = _vision_quat_from_handle_axis(palm_q, axis)
+  y_w = quat_apply(q_hat, torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]))
+  z_w = quat_apply(q_hat, torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]))
+  torch.testing.assert_close(y_w, axis, atol=1e-5, rtol=1e-5)
+  torch.testing.assert_close(
+    z_w[:, 2], torch.tensor([1.0, math.cos(math.pi / 6)]), atol=1e-5, rtol=1e-5
+  )

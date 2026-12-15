@@ -84,6 +84,12 @@ class EvalE2EVisionConfig:
   vision_only: bool = False
   include_hybrid_s2_teacher: bool = False
   """Also evaluate S1 Vision + S2 State Teacher to isolate Skill 2 vision gap."""
+  zero_privilege: bool = False
+  """Enable all 4 zero-privilege vision control switches for Vision Student E2E."""
+  use_vision_spatial_gate: bool = False
+  use_vision_phase_handoff: bool = False
+  use_vision_grasp_latch: bool = False
+  use_vision_release_latch: bool = False
   depth_noise: DepthNoiseCfg = DepthNoiseCfg()
   mount_position_m: float = 0.0
   mount_angle_deg: float = 0.0
@@ -378,9 +384,10 @@ def _eval_mode(
         min_depth_m=s2_min_d,
         max_depth_m=s2_max_d,
       )
-      a1 = s1_net.act(img1, p1)
+      a1, priv1_pred = s1_net(img1, p1)
+      a2, priv2_pred = s2_net(img2, p2)
+      action_term.set_vision_estimates(priv1_pred, priv2_pred)
       if events:
-        a2, priv2_pred = s2_net(img2, p2)
         in_s2_pre = (~done_mask) & action_term.is_skill2 & (~action_term.released)
         if in_s2_pre.any():
           a2_teacher = t_s2(obs_s2)
@@ -408,8 +415,6 @@ def _eval_mode(
           events['at_min_xy_act_mse'] = torch.where(
             closer_step, act_mse, events['at_min_xy_act_mse']
           )
-      else:
-        a2 = s2_net.act(img2, p2)
       actions = torch.where(is_post.unsqueeze(-1), a2, a1)
 
     obs_dict, _rew, terminated, truncated, _extras = env.step(actions)
@@ -595,6 +600,13 @@ def main(cfg: EvalE2EVisionConfig) -> None:
       need_rgb=need_rgb,
       record_video=cfg.record_video,
     )
+    if mode == "vision":
+      act_term = env.action_manager.get_term("body_residual")
+      assert isinstance(act_term, ResidualTeleopE2EBodyAction)
+      act_term.cfg.use_vision_spatial_gate = cfg.zero_privilege or cfg.use_vision_spatial_gate
+      act_term.cfg.use_vision_phase_handoff = cfg.zero_privilege or cfg.use_vision_phase_handoff
+      act_term.cfg.use_vision_grasp_latch = cfg.zero_privilege or cfg.use_vision_grasp_latch
+      act_term.cfg.use_vision_release_latch = cfg.zero_privilege or cfg.use_vision_release_latch
     cam = env.scene.sensors[G1_HEAD_CAM_NAME]
     assert isinstance(cam, CameraSensor)
     r = _eval_mode(

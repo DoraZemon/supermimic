@@ -35,7 +35,7 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_from_matrix
 from mjlab.viewer import ViewerConfig
 
 from supermimic.tasks.task_spec import build_teleop_goal_from_poses
@@ -169,6 +169,28 @@ class ResidualTeleopE2EBodyActionCfg(ActionTermCfg):
 
   copilot_enabled: bool = True
 
+  # Zero-privilege vision control switches (all default False for backward compatibility).
+  use_vision_spatial_gate: bool = False
+  """Replace ground-truth handle/Table-B distances in spatial gates with vision priv_pred."""
+  use_vision_phase_handoff: bool = False
+  """Replace ground-truth lift height & handle distance in Phase 0->1 handoff with vision priv_pred."""
+  use_vision_grasp_latch: bool = False
+  """Drive AutoGraspLatch from vision-reconstructed handle pose instead of sim ground truth."""
+  use_vision_release_latch: bool = False
+  """Drive AutoReleaseLatch from vision-predicted Table-B error/height & wrist proprioceptive velocity."""
+  vision_ema_alpha: float = 0.35
+  """EMA smoothing factor applied to vision priv_pred before zero-privilege gating/latches."""
+  vision_grasp_close_dist: float = 0.048
+  """Max vision-estimated palm-to-handle distance (m) to trigger vision grasp latch."""
+  vision_grasp_min_alignment: float = 0.65
+  """Min |palm_z . handle_y_hat| alignment to trigger vision grasp latch."""
+  vision_grasp_dwell_s: float = 0.06
+  """Continuous readiness dwell (s) before one-way vision grasp latching."""
+  vision_release_xy_tol: float = 0.09
+  """Max vision-estimated Table-B XY error (m) to allow vision release latch."""
+  vision_release_z_tol: float = 0.025
+  """Max vision-estimated height above Table B (m) to allow vision release latch."""
+
   skill1_human_cfg: SyntheticHumanCfg = field(default_factory=SyntheticHumanCfg)
   grasp_cfg: AutoGraspLatchCfg = field(default_factory=AutoGraspLatchCfg)
   skill2_human_cfg: SyntheticPlaceHumanCfg = field(
@@ -178,6 +200,36 @@ class ResidualTeleopE2EBodyActionCfg(ActionTermCfg):
 
   def build(self, env: ManagerBasedRlEnv) -> ResidualTeleopE2EBodyAction:
     return ResidualTeleopE2EBodyAction(self, env)
+
+
+def _vision_quat_from_handle_axis(
+  palm_quat_w: torch.Tensor,
+  handle_axis_in_palm: torch.Tensor,
+) -> torch.Tensor:
+  """Build a right-handed basket orientation quaternion from vision-predicted handle axis.
+
+  Uses only robot proprioceptive ``palm_quat_w`` and vision ``handle_axis_in_palm``:
+    - ``y_hat`` aligns with the handle bar in world frame;
+    - ``x_hat`` is horizontal and perpendicular to ``y_hat`` (the hollow arch axis);
+    - ``z_hat = x_hat x y_hat`` has ``z_hat_z = sqrt(1 - y_hat_z^2) >= 0``.
+  """
+  y_hat = quat_apply(palm_quat_w, handle_axis_in_palm)
+  y_norm = torch.norm(y_hat, dim=-1, keepdim=True)
+  fallback_y = torch.zeros_like(y_hat)
+  fallback_y[:, 1] = 1.0
+  y_hat = torch.where(y_norm > 1e-4, y_hat / y_norm.clamp(min=1e-4), fallback_y)
+
+  z_w = torch.zeros_like(y_hat)
+  z_w[:, 2] = 1.0
+  x_raw = torch.cross(y_hat, z_w, dim=-1)
+  x_norm = torch.norm(x_raw, dim=-1, keepdim=True)
+  fallback_x = torch.zeros_like(y_hat)
+  fallback_x[:, 0] = 1.0
+  x_hat = torch.where(x_norm > 1e-4, x_raw / x_norm.clamp(min=1e-4), fallback_x)
+  z_hat = torch.cross(x_hat, y_hat, dim=-1)
+  z_hat = z_hat / torch.norm(z_hat, dim=-1, keepdim=True).clamp(min=1e-6)
+  rot = torch.stack([x_hat, y_hat, z_hat], dim=-1)
+  return quat_from_matrix(rot)
 
 
 class ResidualTeleopE2EBodyAction(ActionTerm):
@@ -225,6 +277,7 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     )
 
     self._pelvis_body_id = self._entity.body_names.index("pelvis")
+    self._wrist_body_id = self._entity.body_names.index("right_wrist_yaw_link")
     self._palm_site_id = self._entity.site_names.index(cfg.palm_site_name)
     self._index_body_id = self._entity.body_names.index("right_hand_index_1_link")
     self._middle_body_id = self._entity.body_names.index("right_hand_middle_1_link")
@@ -238,6 +291,9 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
       device=self.device,
       dtype=torch.float32,
     )
+    self._vision_priv_s1: torch.Tensor | None = None
+    self._vision_priv_s2: torch.Tensor | None = None
+    self._vision_grasp_dwell_s = torch.zeros(self.num_envs, device=self.device)
 
     # Single shared frozen Stage 1 base policy
     ckpt_dir = cfg.stage1_checkpoint_dir or os.environ.get("SUPERMIMIC_STAGE1_CKPT")
@@ -560,16 +616,52 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     self._grasp.reset(env_ids)
     self._human2.reset(env_ids)
     self._release.reset(env_ids)
+    self._vision_grasp_dwell_s[env_ids] = 0.0
+    if isinstance(env_ids, slice):
+      self._vision_priv_s1 = None
+      self._vision_priv_s2 = None
+    else:
+      if self._vision_priv_s1 is not None:
+        self._vision_priv_s1[env_ids] = 0.0
+      if self._vision_priv_s2 is not None:
+        self._vision_priv_s2[env_ids] = 0.0
+
+  def set_vision_estimates(
+    self,
+    priv_s1: torch.Tensor | None,
+    priv_s2: torch.Tensor | None,
+  ) -> None:
+    """Cache EMA-smoothed vision-student auxiliary predictions for zero-privilege control."""
+    alpha = float(self.cfg.vision_ema_alpha)
+    if priv_s1 is None:
+      self._vision_priv_s1 = None
+    elif self._vision_priv_s1 is None or alpha >= 1.0:
+      self._vision_priv_s1 = priv_s1.detach().clone()
+    else:
+      self._vision_priv_s1 = (1.0 - alpha) * self._vision_priv_s1 + alpha * priv_s1.detach()
+    if priv_s2 is None:
+      self._vision_priv_s2 = None
+    elif self._vision_priv_s2 is None or alpha >= 1.0:
+      self._vision_priv_s2 = priv_s2.detach().clone()
+    else:
+      self._vision_priv_s2 = (1.0 - alpha) * self._vision_priv_s2 + alpha * priv_s2.detach()
 
   def _check_and_perform_handoff(self) -> None:
     """Manage zero-reset phase transitions: Phase 0 (Skill 1) -> Phase 1 (Transit) -> Phase 2 (Skill 2)."""
     # 1. Phase 0 -> Phase 1 (stable through-arch grasp + lift above Table A)
     in_s1 = self._phase == 0
     if in_s1.any():
-      palm_pos_w = self._entity.data.site_pos_w[:, self._palm_site_id]
-      handle_pos_w = self._basket.data.site_pos_w[:, self._handle_site_id]
-      dist = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
-      lift_h = self._basket.data.root_link_pos_w[:, 2] - TABLE_A_TOP_Z
+      if self.cfg.use_vision_phase_handoff:
+        assert self._vision_priv_s1 is not None, (
+          "use_vision_phase_handoff=True requires set_vision_estimates() before env.step()"
+        )
+        dist = torch.norm(self._vision_priv_s1[:, 0:3], dim=-1)
+        lift_h = self._vision_priv_s1[:, 9]
+      else:
+        palm_pos_w = self._entity.data.site_pos_w[:, self._palm_site_id]
+        handle_pos_w = self._basket.data.site_pos_w[:, self._handle_site_id]
+        dist = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
+        lift_h = self._basket.data.root_link_pos_w[:, 2] - TABLE_A_TOP_Z
 
       ready_now = (
         in_s1
@@ -606,11 +698,19 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
         ]
         self._handoff_lift_h[idx] = lift_h[idx]
 
-        z_local = torch.zeros(idx.numel(), 3, device=self.device)
-        z_local[:, 2] = 1.0
-        self._handoff_upright[idx] = quat_apply(
-          self._basket.data.root_link_quat_w[idx], z_local
-        )[:, 2]
+        if self.cfg.use_vision_phase_handoff:
+          assert self._vision_priv_s1 is not None
+          palm_q = self._entity.data.site_quat_w[idx, self._palm_site_id]
+          q_hat = _vision_quat_from_handle_axis(palm_q, self._vision_priv_s1[idx, 6:9])
+          z_local = torch.zeros(idx.numel(), 3, device=self.device)
+          z_local[:, 2] = 1.0
+          self._handoff_upright[idx] = quat_apply(q_hat, z_local)[:, 2]
+        else:
+          z_local = torch.zeros(idx.numel(), 3, device=self.device)
+          z_local[:, 2] = 1.0
+          self._handoff_upright[idx] = quat_apply(
+            self._basket.data.root_link_quat_w[idx], z_local
+          )[:, 2]
 
         # Transfer right-hand grip seamlessly to AutoReleaseLatchController (latched = True)
         self._release.reset(idx)
@@ -791,7 +891,13 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     basket_quat_w = self._basket.data.root_link_quat_w
 
     # --- Compute Skill 1 activation gate ---
-    dist_h = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
+    if self.cfg.use_vision_spatial_gate:
+      assert self._vision_priv_s1 is not None, (
+        "use_vision_spatial_gate=True requires set_vision_estimates() before env.step()"
+      )
+      dist_h = torch.norm(self._vision_priv_s1[:, 0:3], dim=-1)
+    else:
+      dist_h = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
     span1 = self.cfg.skill1_gate_dist_off - self.cfg.skill1_gate_dist_on
     if span1 > 1e-6:
       gate1 = torch.clamp((self.cfg.skill1_gate_dist_off - dist_h) / span1, 0.0, 1.0)
@@ -800,9 +906,16 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     gate1 = torch.where(self._grasp.latched, torch.ones_like(gate1), gate1)
 
     # --- Compute Skill 2 workstation & activation gate ---
-    dist_tb = torch.norm(
-      basket_pos_w[:, :2] - self._table_b_center_xy.unsqueeze(0), dim=-1
-    )
+    if self.cfg.use_vision_spatial_gate:
+      assert self._vision_priv_s2 is not None, (
+        "use_vision_spatial_gate=True requires set_vision_estimates() before env.step()"
+      )
+      b2t_w = quat_apply(self._entity.data.root_link_quat_w, self._vision_priv_s2[:, 9:12])
+      dist_tb = torch.norm(b2t_w[:, :2], dim=-1)
+    else:
+      dist_tb = torch.norm(
+        basket_pos_w[:, :2] - self._table_b_center_xy.unsqueeze(0), dim=-1
+      )
     span2 = self.cfg.table_b_gate_dist_off - self.cfg.table_b_gate_dist_on
     if span2 > 1e-6:
       ws_gate = torch.clamp((self.cfg.table_b_gate_dist_off - dist_tb) / span2, 0.0, 1.0)
@@ -914,26 +1027,91 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     pelvis_pos_w = self._entity.data.body_link_pos_w[:, self._pelvis_body_id]
 
     if (~is_post).any():
-      self._grasp.update_and_apply(
-        palm_pos_w=palm_pos_w,
-        palm_quat_w=palm_quat_w,
-        handle_pos_w=handle_pos_w,
-        basket_quat_w=basket_quat_w,
-        index_pos_w=index_pos_w,
-        middle_pos_w=middle_pos_w,
-        thumb_pos_w=thumb_pos_w,
-      )
+      if self.cfg.use_vision_grasp_latch:
+        assert self._vision_priv_s1 is not None, (
+          "use_vision_grasp_latch=True requires set_vision_estimates() before env.step()"
+        )
+        dist_hat = torch.norm(self._vision_priv_s1[:, 0:3], dim=-1)
+        axis_p = self._vision_priv_s1[:, 6:9]
+        axis_norm = torch.norm(axis_p, dim=-1).clamp(min=1e-6)
+        align_hat = torch.abs(axis_p[:, 2]) / axis_norm
+        ready = (
+          (~is_post)
+          & (dist_hat < self.cfg.vision_grasp_close_dist)
+          & (align_hat > self.cfg.vision_grasp_min_alignment)
+        )
+        self._vision_grasp_dwell_s = torch.where(
+          ready,
+          self._vision_grasp_dwell_s + self._grasp.step_dt,
+          torch.zeros_like(self._vision_grasp_dwell_s),
+        )
+        trigger = self._vision_grasp_dwell_s >= self.cfg.vision_grasp_dwell_s - 1e-6
+        # One-way latch in vision mode so post-grasp hand occlusion cannot spuriously drop the basket.
+        self._grasp._through_arch[:] = ready | self._grasp._latched
+        self._grasp._latched = self._grasp._latched | trigger
+        target = self._grasp._latched.float().unsqueeze(-1)
+        max_delta = self._grasp.step_dt / max(self._grasp.cfg.ramp_time_s, self._grasp.step_dt)
+        delta = torch.clamp(target - self._grasp._gripper_cmd, -max_delta, max_delta)
+        self._grasp._gripper_cmd = torch.clamp(self._grasp._gripper_cmd + delta, 0.0, 1.0)
+      else:
+        self._grasp.update_and_apply(
+          palm_pos_w=palm_pos_w,
+          palm_quat_w=palm_quat_w,
+          handle_pos_w=handle_pos_w,
+          basket_quat_w=basket_quat_w,
+          index_pos_w=index_pos_w,
+          middle_pos_w=middle_pos_w,
+          thumb_pos_w=thumb_pos_w,
+        )
     if is_post.any():
-      self._release.update_and_apply(
-        basket_pos_w=self._basket.data.root_link_pos_w,
-        basket_quat_w=basket_quat_w,
-        basket_lin_vel_w=self._basket.data.root_link_lin_vel_w,
-        basket_ang_vel_w=self._basket.data.root_link_ang_vel_w,
-        palm_pos_w=palm_pos_w,
-        index_pos_w=index_pos_w,
-        thumb_pos_w=thumb_pos_w,
-        pelvis_pos_w=pelvis_pos_w,
-      )
+      if self.cfg.use_vision_release_latch:
+        assert self._vision_priv_s2 is not None, (
+          "use_vision_release_latch=True requires set_vision_estimates() before env.step()"
+        )
+        b2t_w = quat_apply(
+          self._entity.data.root_link_quat_w, self._vision_priv_s2[:, 9:12]
+        )
+        rel_basket_pos_w = torch.zeros_like(palm_pos_w)
+        rel_basket_pos_w[:, :2] = self._table_b_center_xy.unsqueeze(0) - b2t_w[:, :2]
+        # Gate vision release strictly to Phase 2 (Skill 2) so corridor transit noise cannot drop the basket.
+        in_s2 = self.is_skill2
+        rel_basket_pos_w[:, 2] = self._release.cfg.table_b_top_z + torch.where(
+          in_s2, self._vision_priv_s2[:, 12], torch.full_like(self._vision_priv_s2[:, 12], 1.0)
+        )
+        rel_basket_quat_w = _vision_quat_from_handle_axis(
+          palm_quat_w, self._vision_priv_s2[:, 3:6]
+        )
+        rel_lin_vel_w = self._entity.data.body_link_lin_vel_w[:, self._wrist_body_id]
+        rel_ang_vel_w = self._entity.data.body_link_ang_vel_w[:, self._wrist_body_id]
+        orig_xy_tol = self._release.cfg.release_xy_tol
+        orig_z_tol = self._release.cfg.release_z_tol
+        self._release.cfg.release_xy_tol = self.cfg.vision_release_xy_tol
+        self._release.cfg.release_z_tol = self.cfg.vision_release_z_tol
+        try:
+          self._release.update_and_apply(
+            basket_pos_w=rel_basket_pos_w,
+            basket_quat_w=rel_basket_quat_w,
+            basket_lin_vel_w=rel_lin_vel_w,
+            basket_ang_vel_w=rel_ang_vel_w,
+            palm_pos_w=palm_pos_w,
+            index_pos_w=index_pos_w,
+            thumb_pos_w=thumb_pos_w,
+            pelvis_pos_w=pelvis_pos_w,
+          )
+        finally:
+          self._release.cfg.release_xy_tol = orig_xy_tol
+          self._release.cfg.release_z_tol = orig_z_tol
+      else:
+        self._release.update_and_apply(
+          basket_pos_w=self._basket.data.root_link_pos_w,
+          basket_quat_w=basket_quat_w,
+          basket_lin_vel_w=self._basket.data.root_link_lin_vel_w,
+          basket_ang_vel_w=self._basket.data.root_link_ang_vel_w,
+          palm_pos_w=palm_pos_w,
+          index_pos_w=index_pos_w,
+          thumb_pos_w=thumb_pos_w,
+          pelvis_pos_w=pelvis_pos_w,
+        )
 
     # Re-apply combined per-env Dex3-1 right-hand targets so mixed-phase batches
     # always get their exact phase's gripper command.
