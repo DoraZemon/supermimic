@@ -35,9 +35,15 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_from_matrix
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
+from supermimic.copilot.control import (
+  compute_linear_spatial_gate,
+)
+from supermimic.copilot.control import (
+  quat_from_axis_in_frame as _vision_quat_from_handle_axis,
+)
 from supermimic.tasks.task_spec import build_teleop_goal_from_poses
 
 from . import copilot as copilot_mdp
@@ -200,36 +206,6 @@ class ResidualTeleopE2EBodyActionCfg(ActionTermCfg):
 
   def build(self, env: ManagerBasedRlEnv) -> ResidualTeleopE2EBodyAction:
     return ResidualTeleopE2EBodyAction(self, env)
-
-
-def _vision_quat_from_handle_axis(
-  palm_quat_w: torch.Tensor,
-  handle_axis_in_palm: torch.Tensor,
-) -> torch.Tensor:
-  """Build a right-handed basket orientation quaternion from vision-predicted handle axis.
-
-  Uses only robot proprioceptive ``palm_quat_w`` and vision ``handle_axis_in_palm``:
-    - ``y_hat`` aligns with the handle bar in world frame;
-    - ``x_hat`` is horizontal and perpendicular to ``y_hat`` (the hollow arch axis);
-    - ``z_hat = x_hat x y_hat`` has ``z_hat_z = sqrt(1 - y_hat_z^2) >= 0``.
-  """
-  y_hat = quat_apply(palm_quat_w, handle_axis_in_palm)
-  y_norm = torch.norm(y_hat, dim=-1, keepdim=True)
-  fallback_y = torch.zeros_like(y_hat)
-  fallback_y[:, 1] = 1.0
-  y_hat = torch.where(y_norm > 1e-4, y_hat / y_norm.clamp(min=1e-4), fallback_y)
-
-  z_w = torch.zeros_like(y_hat)
-  z_w[:, 2] = 1.0
-  x_raw = torch.cross(y_hat, z_w, dim=-1)
-  x_norm = torch.norm(x_raw, dim=-1, keepdim=True)
-  fallback_x = torch.zeros_like(y_hat)
-  fallback_x[:, 0] = 1.0
-  x_hat = torch.where(x_norm > 1e-4, x_raw / x_norm.clamp(min=1e-4), fallback_x)
-  z_hat = torch.cross(x_hat, y_hat, dim=-1)
-  z_hat = z_hat / torch.norm(z_hat, dim=-1, keepdim=True).clamp(min=1e-6)
-  rot = torch.stack([x_hat, y_hat, z_hat], dim=-1)
-  return quat_from_matrix(rot)
 
 
 class ResidualTeleopE2EBodyAction(ActionTerm):
@@ -898,12 +874,12 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
       dist_h = torch.norm(self._vision_priv_s1[:, 0:3], dim=-1)
     else:
       dist_h = torch.norm(handle_pos_w - palm_pos_w, dim=-1)
-    span1 = self.cfg.skill1_gate_dist_off - self.cfg.skill1_gate_dist_on
-    if span1 > 1e-6:
-      gate1 = torch.clamp((self.cfg.skill1_gate_dist_off - dist_h) / span1, 0.0, 1.0)
-    else:
-      gate1 = (dist_h <= self.cfg.skill1_gate_dist_off).float()
-    gate1 = torch.where(self._grasp.latched, torch.ones_like(gate1), gate1)
+    gate1 = compute_linear_spatial_gate(
+      dist_h,
+      self.cfg.skill1_gate_dist_on,
+      self.cfg.skill1_gate_dist_off,
+      force_on=self._grasp.latched,
+    )
 
     # --- Compute Skill 2 workstation & activation gate ---
     if self.cfg.use_vision_spatial_gate:
@@ -916,12 +892,12 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
       dist_tb = torch.norm(
         basket_pos_w[:, :2] - self._table_b_center_xy.unsqueeze(0), dim=-1
       )
-    span2 = self.cfg.table_b_gate_dist_off - self.cfg.table_b_gate_dist_on
-    if span2 > 1e-6:
-      ws_gate = torch.clamp((self.cfg.table_b_gate_dist_off - dist_tb) / span2, 0.0, 1.0)
-    else:
-      ws_gate = (dist_tb <= self.cfg.table_b_gate_dist_off).float()
-    ws_gate = torch.where(self._release.released, torch.ones_like(ws_gate), ws_gate)
+    ws_gate = compute_linear_spatial_gate(
+      dist_tb,
+      self.cfg.table_b_gate_dist_on,
+      self.cfg.table_b_gate_dist_off,
+      force_on=self._release.released,
+    )
     self._workstation_gate[:] = torch.where(
       is_s2, ws_gate, torch.zeros_like(ws_gate)
     ).unsqueeze(-1)

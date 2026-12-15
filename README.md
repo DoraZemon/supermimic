@@ -7,11 +7,23 @@ SuperMimic trains a humanoid whole-body motion tracker with one differentiable w
 本实验分支（`experiment/basket-v1`）聚焦 **Unitree G1 (29-DoF) + Dex3-1** 全身移动操作残差副驾（Humanoid Residual Copilot），已完成：
 1. **Stage 1 v2 对称遥操底座 → Stage 2 双技能 → E2E 端到端串联**（64-env 最高 `92.2%` 全程成功率）；
 2. **路线 B 头部第一视角纯深度视觉蒸馏（D435i `64×64` Depth-only Online DAgger）**（未见种子 `seed=123` 端到端 `82.8%`，追平上帝视角 Teacher `81.2%`）；
-3. **MorphMimic `v0.1` 冻结底座 + 双技能深度视觉副驾**：已完成状态 Teacher 重训、双 Student 蒸馏与 E2E 评测。2026-12-09 同轮 32 环境（`seed=42`）全程退手成功数为 Base **0/32**、Teacher **23/32**、Student **22/32**。下一步是多种子泛化评测。实验室主机请按[最新同步说明](docs/morphmimic_vision_handoff.md)分别拉代码和实验产物。
+3. **MorphMimic `v0.1` 冻结底座 + 扰动加固与零特权深度视觉副驾**：已完成合成 D435i 深度/场景扰动重训、E2E 交接对齐与零特权外围控制（`--zero-privilege`）。3 种子 96 回合全程退手成功率：**干净 70.8% / 扰动 67.7%**（跌倒 `0%`），详见[视觉实验交接](docs/morphmimic_vision_handoff.md)。
+4. **跨任务模块化内核（`src/supermimic/copilot/`）**：已将空间门控、有界残差合成、EMA 滤波、单向停留锁存、D435i 深度扰动流与通用视觉 Student 网络抽离为任务无关核心包，支持新任务零改动复用 L0–L2。
 
+- 模块化与跨任务迁移架构：[docs/copilot_modular_architecture.md](docs/copilot_modular_architecture.md)
+- G1 + Dex3-1 + D435i 真机部署指南：[docs/real_robot_deployment_guide.md](docs/real_robot_deployment_guide.md)
 - 自主开发与调参基本功手册：[指导文档.md](指导文档.md)
 - 详细中文文档：[使用指南.md](使用指南.md)
 - 最新研究进度、正在解决的问题、权重路径与跨机交接：[对话上下文.md](对话上下文.md)
+
+### Copilot 四层模块化结构
+
+| 层次 | 职责与核心代码 | 跨任务复用度 |
+| :--- | :--- | :--- |
+| **L0 · 机器人与冻结全身底座** | G1 29-DoF + Dex3-1 模型、冻结 MorphMimic 全身底座、`21D→670D` 遥操适配器 | **100% 复用（免重训）** |
+| **L1 · 通用副驾内核** | `src/supermimic/copilot/control.py`（空间门控、有界残差合成、EMA、单向锁存、局部轴向姿态重建）+ Tier 1 人形稳定奖励 | **100% 复用（零任务假设）** |
+| **L2 · 视觉感知与蒸馏层** | `src/supermimic/copilot/perception.py`、`vision_policy.py`（D435i 配置/外参抖动、`DepthStream` 扰动、通用 `EgocentricVisionStudent`） | **代码 100% 复用**（按新任务重训权重） |
+| **L3 · 任务专属层** | `src/supermimic/tasks/<task>/`（物体/工位资产、特权观测切片、Tier 2/3 奖励与多阶段编排） | **换任务时唯一需新增/替换** |
 
 ---
 
@@ -73,14 +85,16 @@ uv sync --locked
 ```bash
 cd ~/ws/supermimic_ws/supermimic
 
-# 1) 全套果篮 Copilot 单元测试（纯 CPU，约 5 秒，应 10/10 passed）
+# 1) 全套 Copilot 核心与果篮单元测试（纯 CPU，约 5 秒，应 20/20 passed）
 env -u PYTHONPATH uv run pytest \
+  tests/test_copilot_core.py \
+  tests/test_egocentric_camera.py \
   tests/test_basket_copilot.py \
   tests/test_basket_place_copilot.py \
   tests/test_basket_e2e_copilot.py -q
 
 # 2) 代码静态检查
-env -u PYTHONPATH uv run ruff check src/supermimic/tasks/basket/ src/supermimic/scripts/
+env -u PYTHONPATH uv run ruff check src/supermimic/copilot/ src/supermimic/tasks/basket/ src/supermimic/scripts/
 
 # 3) GPU 与 MuJoCo-Warp 冒烟检查（约 10 秒）
 CUDA_VISIBLE_DEVICES=0 uv run python -c \
