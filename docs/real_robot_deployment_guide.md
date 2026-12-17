@@ -16,13 +16,13 @@ $$
 
 真机部署仅需以下 3 个模型权重文件（总计约 10 MB 级别）：
 
-| 组件 | 推荐权重路径 | 输入 | 输出 |
+| 组件 | 推荐权重路径（已随 Git 同步） | 输入 | 输出 |
 | :--- | :--- | :--- | :--- |
-| **Stage 1 全身底座**（冻结 MorphMimic `v0.1` `action_motion`） | `checkpoints/morphmimic_v01/morphmimic_g1_motion.pt` | `930D` 本体 10 帧历史 + `670D` 未来 10 帧运动目标 | `29D` 身体基础动作 $a_t^{\text{base}}$ |
-| **Skill 1 视觉副驾**（桌 A 抓取提举，深度+场景+多速度加固版） | `logs/vision_student/morphmimic_s1_depth_64px_s42_speed_dr_v1/best.pt` | `1×64×64` 深度图（`0.15–1.50 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `10D` 辅助几何估计 `priv1_pred` |
-| **Skill 2 视觉副驾**（桌 B 居中放置与两步退手，深度+场景+多速度加固版） | `logs/vision_student/morphmimic_s2_depth_64px_s42_speed_dr_v1/best.pt` | `1×64×64` 深度图（`0.15–1.80 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `18D` 辅助几何估计 `priv2_pred` |
+| **Stage 1 全身底座**（冻结 MorphMimic `v0.1` `action_motion`） | `release_weights/morphmimic_basket_v1/morphmimic_g1_motion.pt` | `930D` 本体 10 帧历史 + `670D` 未来 10 帧运动目标 | `29D` 身体基础动作 $a_t^{\text{base}}$ |
+| **Skill 1 视觉副驾**（桌 A 抓取提举，深度+场景+多速度加固版） | `release_weights/morphmimic_basket_v1/skill1_vision_depth_speed_dr.pt` | `1×64×64` 深度图（`0.15–1.50 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `10D` 辅助几何估计 `priv1_pred` |
+| **Skill 2 视觉副驾**（桌 B 居中放置与两步退手，深度+场景+多速度加固版） | `release_weights/morphmimic_basket_v1/skill2_vision_depth_speed_dr.pt` | `1×64×64` 深度图（`0.15–1.80 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `18D` 辅助几何估计 `priv2_pred` |
 
-> **注意**：`best.pt` 权重文件不随 Git 同步。部署前请确保两套 `speed_dr_v1` 权重（或固定速度备选 `depth_scene_v1`）与 `morphmimic_g1_motion.pt` 已同步至部署主机。
+> **说明**：以上 3 个推理权重及 2 个续训用 Teacher 权重均已打包在 `release_weights/morphmimic_basket_v1/`（共约 55 MB，随 Git 直接拉取，无需手动拷贝）。
 > **推理平滑与遥操速度注意**（2026-12-17 实测结论）：
 > - **不要对总目标 `q_target` 外挂重度低通滤波**：原始 `raw` 输出平均单拍变化仅 `0.0084 rad`（~0.48°/步）、上肢速度 RMS `0.37 rad/s`，已足够平顺；训练后外挂重度滤波会破坏底座闭环相位裕度，反而引发过冲和碰桌。
 > - **遥操速度建议做死区映射与上限保护**：避开 MorphMimic 底座极低速（`≤0.50×`）迈步死区，将人类有效行走速度映射到 `0.75×–1.15×` 区间，并保证喂给底座与 Copilot 的 `human_teleop_goal[:, :3]` 完全一致。
@@ -169,7 +169,7 @@ uv run python - <<'PY'
 import torch
 from supermimic.tasks.basket.morphmimic_base import FrozenMorphMimicMotionBase
 
-old_pt = "checkpoints/morphmimic_v01/morphmimic_g1_motion.pt"
+old_pt = "release_weights/morphmimic_basket_v1/morphmimic_g1_motion.pt"
 new_onnx = "checkpoints/morphmimic_v02/policy.onnx"
 new_json = "checkpoints/morphmimic_v02/g1_amber.json"
 out_pt = "checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt"
@@ -193,10 +193,10 @@ MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=0 uv run python -m supermimic.scripts.eval_ba
   --morphmimic-pt-path checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt \
   --handoff-min-lift-m 0.045 --episode-length-s 42 --num-envs 32 --seed 123 \
   --vision-only --zero-privilege \
-  --skill1-teacher logs/rsl_rl/g1_basket_copilot_v1/2026-12-17_16-20-20_morphmimic_s1_speed_dr_v1/model_1748.pt \
-  --skill2-teacher logs/rsl_rl/g1_basket_place_copilot_v1/2026-12-17_16-29-17_morphmimic_s2_speed_dr_v1/model_1548.pt \
-  --skill1-vision logs/vision_student/morphmimic_s1_depth_64px_s42_speed_dr_v1/best.pt \
-  --skill2-vision logs/vision_student/morphmimic_s2_depth_64px_s42_speed_dr_v1/best.pt
+  --skill1-teacher release_weights/morphmimic_basket_v1/skill1_teacher_speed_dr.pt \
+  --skill2-teacher release_weights/morphmimic_basket_v1/skill2_teacher_speed_dr.pt \
+  --skill1-vision release_weights/morphmimic_basket_v1/skill1_vision_depth_speed_dr.pt \
+  --skill2-vision release_weights/morphmimic_basket_v1/skill2_vision_depth_speed_dr.pt
 ```
 
 - 若 `RetrSuc ≥ 65%` 且 `Fell = 0%`、碰桌 `< 0.5%`，说明新旧底座差异很小，可直接进入 **Step 4** 真机外挂对接；

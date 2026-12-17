@@ -11,7 +11,7 @@ SuperMimic trains a humanoid whole-body motion tracker with one differentiable w
 4. **跨任务模块化内核（`src/supermimic/copilot/`）**：已将空间门控、有界残差合成、EMA 滤波、单向停留锁存、D435i 深度扰动流与通用视觉 Student 网络抽离为任务无关核心包，支持新任务零改动复用 L0–L2。
 
 - 模块化与跨任务迁移架构：[docs/copilot_modular_architecture.md](docs/copilot_modular_architecture.md)
-- G1 + Dex3-1 + D435i 真机部署指南：[docs/real_robot_deployment_guide.md](docs/real_robot_deployment_guide.md)
+- G1 + Dex3-1 + D435i 真机部署指南：[docs/real_robot_deployment_guide.md](docs/real_robot_deployment_guide.md)（已验收权重随 Git 同步于 [`release_weights/morphmimic_basket_v1/`](release_weights/morphmimic_basket_v1/README.md)）
 - 自主开发与调参基本功手册：[指导文档.md](指导文档.md)
 - 详细中文文档：[使用指南.md](使用指南.md)
 - 最新研究进度、正在解决的问题、权重路径与跨机交接：[对话上下文.md](对话上下文.md)
