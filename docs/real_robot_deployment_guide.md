@@ -154,3 +154,93 @@ $$
 | **Stage B：吊装空跑** | 机器人挂安全保护架离地，开启零残差（`copilot_enabled=False`）再开启副驾 | 29-DoF 关节映射、符号方向、Dex3-1 7 关节开合方向 100% 正确；切换阶段无动作跳变 |
 | **Stage C：地面零残差遥操** | `copilot_enabled=False`，纯 MorphMimic 底座地面行走、转向与伸手 | 行走稳健、急停与副驾使能开关响应正常 |
 | **Stage D：视觉副驾实景闭环** | 桌 A/桌 B 放置 `~1.1 kg` 提手果篮，先仅开 `Skill 1`（`alpha` 可从 `50%` 逐步拉到 `100%`），再串接 `Transit + Skill 2` | 视觉门控与抓放锁存触发时机合理，无剧烈碰桌或自碰撞，操作员随时可一键切回纯底座 |
+
+---
+
+## 8. 新版/微调 MorphMimic 底座快速对接 SOP（供上机电脑本地 AI 直接执行）
+
+如果上机电脑运行的 MorphMimic 底座已经做过细微调整并重训（与 `checkpoints/morphmimic_v01/morphmimic_g1_motion.pt` 权重不一致），**严禁直接将旧 Copilot 权重叠加到新底座上**。请本地 AI 按以下 4 步完成核对、拆包、对接或快速适配重训：
+
+### Step 1：核对新版底座与旧版 `morphmimic_g1_motion.pt` 的差异
+将真机端新版 MorphMimic 的 `policy.onnx` 与 `g1_amber.json` 拷贝到 `checkpoints/morphmimic_v02/`，在 `supermimic/` 仓库根目录运行拆包与比对脚本：
+
+```bash
+uv run python - <<'PY'
+import torch
+from supermimic.tasks.basket.morphmimic_base import FrozenMorphMimicMotionBase
+
+old_pt = "checkpoints/morphmimic_v01/morphmimic_g1_motion.pt"
+new_onnx = "checkpoints/morphmimic_v02/policy.onnx"
+new_json = "checkpoints/morphmimic_v02/g1_amber.json"
+out_pt = "checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt"
+
+base_new = FrozenMorphMimicMotionBase.from_onnx_and_json(new_onnx, new_json, device="cpu")
+base_new.save_unpacked(out_pt, json_path=new_json)
+print("Saved unpacked base:", out_pt)
+
+base_old = FrozenMorphMimicMotionBase.from_unpacked_pt(old_pt, device="cpu")
+print("joint_names identical:", base_old.joint_names == base_new.joint_names)
+print("max |default_q diff|:", float((base_old.default_joint_pos - base_new.default_joint_pos).abs().max()))
+print("max |action_scale diff|:", float((base_old.action_scale - base_new.action_scale).abs().max()))
+PY
+```
+
+### Step 2：挂新底座跑一轮零样本基线（2 分钟）
+先直接用现有 `speed_dr_v1` 权重挂新底座跑 32-env 零特权评估，判断微调带来的掉点幅度：
+
+```bash
+MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=0 uv run python -m supermimic.scripts.eval_basket_e2e_vision_copilot \
+  --morphmimic-pt-path checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt \
+  --handoff-min-lift-m 0.045 --episode-length-s 42 --num-envs 32 --seed 123 \
+  --vision-only --zero-privilege \
+  --skill1-teacher logs/rsl_rl/g1_basket_copilot_v1/2026-12-17_16-20-20_morphmimic_s1_speed_dr_v1/model_1748.pt \
+  --skill2-teacher logs/rsl_rl/g1_basket_place_copilot_v1/2026-12-17_16-29-17_morphmimic_s2_speed_dr_v1/model_1548.pt \
+  --skill1-vision logs/vision_student/morphmimic_s1_depth_64px_s42_speed_dr_v1/best.pt \
+  --skill2-vision logs/vision_student/morphmimic_s2_depth_64px_s42_speed_dr_v1/best.pt
+```
+
+- 若 `RetrSuc ≥ 65%` 且 `Fell = 0%`、碰桌 `< 0.5%`，说明新旧底座差异很小，可直接进入 **Step 4** 真机外挂对接；
+- 若出现明显掉点、碰桌或掉篮，立即执行 **Step 3**（约 45 分钟完成完整适配重训）。
+
+### Step 3：针对新底座的 45 分钟快速适配重训（单卡 GPU）
+1. **续训 Skill 1 / Skill 2 State Teacher**（从现有 `speed_dr_v1` 续训 350 iters，约 18 分钟）：
+```bash
+# Skill 1
+CUDA_VISIBLE_DEVICES=0 uv run python -m supermimic.scripts.train_basket_morphmimic_copilot \
+  --env.scene.num-envs 2048 \
+  --env.actions.body-residual.morphmimic-pt-path checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt \
+  --env.actions.body-residual.speed-scale-range '(0.75,1.25)' \
+  --agent.resume True \
+  --agent.load-run 2026-12-17_16-20-20_morphmimic_s1_speed_dr_v1 \
+  --agent.load-checkpoint model_1748.pt \
+  --agent.run-name morphmimic_s1_v2base_adapt \
+  --agent.max-iterations 350 --agent.save-interval 100 --agent.logger tensorboard
+
+# Skill 2
+CUDA_VISIBLE_DEVICES=0 uv run python -m supermimic.scripts.train_basket_morphmimic_place_copilot \
+  --env.scene.num-envs 2048 \
+  --env.actions.body-residual.morphmimic-pt-path checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt \
+  --env.actions.body-residual.speed-scale-range '(0.75,1.25)' \
+  --agent.resume True \
+  --agent.load-run 2026-12-17_16-29-17_morphmimic_s2_speed_dr_v1 \
+  --agent.load-checkpoint model_1548.pt \
+  --agent.run-name morphmimic_s2_v2base_adapt \
+  --agent.max-iterations 350 --agent.save-interval 100 --agent.logger tensorboard
+```
+2. **蒸馏新版 Depth Student（各 80 轮 DAgger，约 10 分钟）**：将上述新生成的两个 `model_*.pt` 分别传入 `train_basket_vision_student` 与 `train_basket_place_vision_student`（同时传 `--morphmimic-pt-path checkpoints/morphmimic_v02/morphmimic_g1_motion_v2.pt`、深度/场景扰动与 `--speed-scale-min 0.75 --speed-scale-max 1.25`）。
+
+### Step 4：在真机已有 MorphMimic 主循环中外挂 Copilot（最小侵入接法）
+无需在真机端安装 `mjlab` 或 MuJoCo。只需引入本仓库的任务无关通用包 `src/supermimic/copilot/`（纯 PyTorch）：
+
+1. **初始化（启动一次）**：
+   - 加载 `EgocentricVisionStudent`（Skill 1：`priv_dim=10, max_depth_m=1.50`；Skill 2：`priv_dim=18, max_depth_m=1.80`）及各自 `best.pt`；
+   - 初始化 `VisionEstimateEMA(alpha=0.35)` 与 `OneWayDwellLatch(dwell_s=0.06, step_dt=dt, ramp_time_s=0.12)`；
+   - 按第 3.2 节构造 `alpha_s1`（上肢 `0.60`、`wrist_pitch/yaw × 3.5`、下肢 `0.10`）和 `alpha_s2`（上肢 `0.35`、下肢 `0.10`）。
+2. **每个 50 Hz 控制周期（嵌入真机 MorphMimic 循环中）**：
+   - 从 D435i 取最新深度帧并调用 `preprocess_depth(depth_bhw1, 0.15, max_d)`；
+   - 按第 4.2 节拼装 `172D` 非特权向量（注意：Skill 2 必须减去持篮预备零点；`human_teleop_goal[:, :3]` 必须等于送给底座的实际 `(vx, vy, wz)`；`base_action` 为真机 MorphMimic 底座本拍输出）；
+   - 调用 `raw_res, priv_pred = student(img, proprio)` 并经 `VisionEstimateEMA` 平滑；
+   - 用 `compute_linear_spatial_gate(...)` 计算门控 $g_t$，用 `compose_residual_action(base_action, raw_res, g_t, alpha)` 合成最终 `total_action`（若硬件开关 `copilot_enabled=False`，直接置残差为 `0`）；
+   - 用 `q_target = q_default + action_scale * total_action` 下发给真机底层伺服（**不要对 `q_target` 外挂重度低通滤波**）；右手 Dex3-1 目标由 `OneWayDwellLatch` 或操作员按键覆盖驱动。
+3. **给上机电脑本地 AI 的直接指令模板**：
+   > “请先阅读 `docs/real_robot_deployment_guide.md` 全文（尤其是第 2–5 节和第 8 节）以及 `src/supermimic/copilot/`。请帮我检查本机真机项目正在运行的 MorphMimic `policy.onnx` 与 `g1_amber.json` 是否与 `checkpoints/morphmimic_v01/morphmimic_g1_motion.pt` 一致；然后按第 8 节 Step 4 将 `EgocentricVisionStudent` 残差叠加、D435i `64×64` 深度预处理、零特权门控与抓放锁存接入本机真机控制循环，并保留 `copilot_enabled` 一键安全回退开关。”
