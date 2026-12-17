@@ -6,6 +6,7 @@ import torch
 
 from supermimic.copilot import (
   EgocentricVisionStudent,
+  JointTargetSmoother,
   OneWayDwellLatch,
   VisionEstimateEMA,
   compose_residual_action,
@@ -67,3 +68,21 @@ def test_egocentric_vision_student_arbitrary_task_dims() -> None:
   act, priv = net(img, prop)
   assert act.shape == (3, 29)
   assert priv.shape == (3, 12)
+
+
+def test_joint_target_smoother_separates_upper_and_lower() -> None:
+  upper_mask = torch.tensor([False, False, True, True])
+  smoother = JointTargetSmoother(
+    num_envs=2,
+    upper_mask=upper_mask,
+    step_dt=0.02,
+    upper_ema=0.5,
+    lower_ema=1.0,
+    upper_max_vel_rad_s=2.0,  # max 0.04 rad per 0.02s step
+  )
+  q0 = torch.zeros(2, 4)
+  q_tgt = torch.ones(2, 4)
+  q1 = smoother.step(q_tgt, q_current=q0)
+  # Lower joints pass through directly; upper joints are slew-limited to 0.04 rad
+  torch.testing.assert_close(q1[:, :2], torch.ones(2, 2))
+  torch.testing.assert_close(q1[:, 2:], torch.full((2, 2), 0.04))

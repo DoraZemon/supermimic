@@ -86,9 +86,8 @@ class EgocentricVisionStudent(nn.Module):
       nn.ELU(),
     )
 
-    self.proprio_encoder = nn.Sequential(
+    self.proprio_mlp = nn.Sequential(
       nn.Linear(proprio_dim, 256),
-      nn.LayerNorm(256),
       nn.ELU(),
       nn.Linear(256, proprio_feat_dim),
       nn.LayerNorm(proprio_feat_dim),
@@ -103,15 +102,16 @@ class EgocentricVisionStudent(nn.Module):
       nn.ELU(),
     )
     self.action_head = nn.Linear(256, action_dim)
-    self.priv_head = nn.Linear(256, priv_dim)
+    self.aux_priv_head = nn.Linear(fused_dim, priv_dim)
 
   def forward(
     self, img_bchw: torch.Tensor, proprio: torch.Tensor
   ) -> tuple[torch.Tensor, torch.Tensor]:
     v = self.visual_proj(self.cnn(img_bchw))
-    p = self.proprio_encoder(self.proprio_norm(proprio))
-    h = self.trunk(torch.cat([v, p], dim=-1))
-    return self.action_head(h), self.priv_head(h)
+    p = self.proprio_mlp(self.proprio_norm(proprio))
+    fused = torch.cat([v, p], dim=-1)
+    h = self.trunk(fused)
+    return self.action_head(h), self.aux_priv_head(fused)
 
   @torch.no_grad()
   def act(self, img_bchw: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:

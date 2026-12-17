@@ -170,3 +170,88 @@ class OneWayDwellLatch:
     delta = torch.clamp(target - self._cmd, -max_delta, max_delta)
     self._cmd = torch.clamp(self._cmd + delta, 0.0, 1.0)
     return self._cmd
+
+
+class JointTargetSmoother:
+  """Per-joint EMA + slew-rate limiter for smooth, hardware-safe joint targets.
+
+  Separates upper-body and lower-body smoothing so upper-body manipulation can
+  be softened without introducing balance-degrading phase lag into the legs.
+  When ``upper_ema == 1.0``, ``lower_ema == 1.0``, and both ``max_vel_rad_s <= 0``,
+  this is an exact no-op.
+  """
+
+  def __init__(
+    self,
+    *,
+    num_envs: int,
+    upper_mask: torch.Tensor,
+    step_dt: float,
+    upper_ema: float = 1.0,
+    lower_ema: float = 1.0,
+    upper_max_vel_rad_s: float = 0.0,
+    lower_max_vel_rad_s: float = 0.0,
+    ref_ctrl_dt: float = 0.02,
+    device: str | torch.device = "cpu",
+  ) -> None:
+    self.device = torch.device(device)
+    self.step_dt = float(step_dt)
+    mask = upper_mask.to(device=self.device, dtype=torch.bool)
+    self._enabled = (
+      upper_ema < 1.0
+      or lower_ema < 1.0
+      or upper_max_vel_rad_s > 0.0
+      or lower_max_vel_rad_s > 0.0
+    )
+
+    def _to_substep_alpha(a_ref: float) -> float:
+      a = float(min(max(a_ref, 1e-4), 1.0))
+      if a >= 1.0:
+        return 1.0
+      return 1.0 - (1.0 - a) ** (self.step_dt / max(ref_ctrl_dt, 1e-6))
+
+    a_u = _to_substep_alpha(upper_ema)
+    a_l = _to_substep_alpha(lower_ema)
+    self._alpha = torch.where(
+      mask,
+      torch.full((mask.numel(),), a_u, device=self.device),
+      torch.full((mask.numel(),), a_l, device=self.device),
+    ).unsqueeze(0)
+
+    inf = float("inf")
+    v_u = upper_max_vel_rad_s * self.step_dt if upper_max_vel_rad_s > 0.0 else inf
+    v_l = lower_max_vel_rad_s * self.step_dt if lower_max_vel_rad_s > 0.0 else inf
+    self._max_delta = torch.where(
+      mask,
+      torch.full((mask.numel(),), v_u, device=self.device),
+      torch.full((mask.numel(),), v_l, device=self.device),
+    ).unsqueeze(0)
+
+    self._q_prev = torch.zeros(num_envs, mask.numel(), device=self.device)
+    self._initialized = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+
+  @property
+  def enabled(self) -> bool:
+    return self._enabled
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None or isinstance(env_ids, slice):
+      self._initialized.fill_(False)
+    else:
+      self._initialized[env_ids] = False
+
+  def step(
+    self, q_target: torch.Tensor, q_current: torch.Tensor | None = None
+  ) -> torch.Tensor:
+    """Filter & rate-limit ``q_target``; seeds from ``q_current`` on first step."""
+    if not self._enabled:
+      return q_target
+    if not self._initialized.all():
+      seed = q_current if q_current is not None else q_target
+      self._q_prev = torch.where(self._initialized.unsqueeze(-1), self._q_prev, seed)
+      self._initialized.fill_(True)
+    q_filt = (1.0 - self._alpha) * self._q_prev + self._alpha * q_target
+    delta = torch.clamp(q_filt - self._q_prev, -self._max_delta, self._max_delta)
+    q_out = self._q_prev + delta
+    self._q_prev = q_out
+    return q_out

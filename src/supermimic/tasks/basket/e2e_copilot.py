@@ -39,6 +39,7 @@ from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
 from supermimic.copilot.control import (
+  JointTargetSmoother,
   compute_linear_spatial_gate,
 )
 from supermimic.copilot.control import (
@@ -197,6 +198,18 @@ class ResidualTeleopE2EBodyActionCfg(ActionTermCfg):
   vision_release_z_tol: float = 0.025
   """Max vision-estimated height above Table B (m) to allow vision release latch."""
 
+  # Hardware-safe joint target smoothness & slew-rate limits (disabled by default).
+  upper_ema: float = 1.0
+  """50 Hz-equivalent EMA alpha for upper-body joint targets (1.0 = no filtering)."""
+  lower_ema: float = 1.0
+  """50 Hz-equivalent EMA alpha for lower-body joint targets (1.0 = no filtering)."""
+  upper_max_vel_rad_s: float = 0.0
+  """Max upper-body joint target slew rate in rad/s (0.0 = unlimited)."""
+  lower_max_vel_rad_s: float = 0.0
+  """Max lower-body joint target slew rate in rad/s (0.0 = unlimited)."""
+  residual_ema: float = 1.0
+  """50 Hz EMA alpha applied ONLY to Copilot residual_actions (keeps base lag-free)."""
+
   skill1_human_cfg: SyntheticHumanCfg = field(default_factory=SyntheticHumanCfg)
   grasp_cfg: AutoGraspLatchCfg = field(default_factory=AutoGraspLatchCfg)
   skill2_human_cfg: SyntheticPlaceHumanCfg = field(
@@ -270,6 +283,8 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     self._vision_priv_s1: torch.Tensor | None = None
     self._vision_priv_s2: torch.Tensor | None = None
     self._vision_grasp_dwell_s = torch.zeros(self.num_envs, device=self.device)
+    self._target_smoother: JointTargetSmoother | None = None
+    self._last_q_target = torch.zeros(self.num_envs, 29, device=self.device)
 
     # Single shared frozen Stage 1 base policy
     ckpt_dir = cfg.stage1_checkpoint_dir or os.environ.get("SUPERMIMIC_STAGE1_CKPT")
@@ -593,6 +608,8 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     self._human2.reset(env_ids)
     self._release.reset(env_ids)
     self._vision_grasp_dwell_s[env_ids] = 0.0
+    if self._target_smoother is not None:
+      self._target_smoother.reset(env_ids)
     if isinstance(env_ids, slice):
       self._vision_priv_s1 = None
       self._vision_priv_s2 = None
@@ -945,6 +962,11 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
       self._residual_actions[:] = torch.where(
         is_s2.unsqueeze(-1), s2_res, torch.where(is_tr.unsqueeze(-1), tr_res, base_res)
       )
+      if self.cfg.residual_ema < 1.0:
+        a = float(min(max(self.cfg.residual_ema, 1e-3), 1.0))
+        self._residual_actions[:] = (
+          (1.0 - a) * self._prev_residual_actions + a * self._residual_actions
+        )
     else:
       self._activation_gate.zero_()
       self._tanh_actions.zero_()
@@ -984,10 +1006,34 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
     self._total_actions[:] = self._base_actions + self._residual_actions
 
   def apply_actions(self) -> None:
+    if self._target_smoother is None:
+      upper_mask = torch.tensor(
+        [
+          not any(re.fullmatch(pat, name) for pat in _LOWER_BODY_PATTERNS)
+          for name in self._body_joint_names
+        ],
+        device=self.device,
+        dtype=torch.bool,
+      )
+      self._target_smoother = JointTargetSmoother(
+        num_envs=self.num_envs,
+        upper_mask=upper_mask,
+        step_dt=self._env.physics_dt,
+        upper_ema=self.cfg.upper_ema,
+        lower_ema=self.cfg.lower_ema,
+        upper_max_vel_rad_s=self.cfg.upper_max_vel_rad_s,
+        lower_max_vel_rad_s=self.cfg.lower_max_vel_rad_s,
+        ref_ctrl_dt=self._env.step_dt,
+        device=self.device,
+      )
     q_target = (
       self._default_joint_pos_s1.unsqueeze(0)
       + self._action_scale.unsqueeze(0) * self._total_actions
     )
+    if self._target_smoother.enabled:
+      q_cur = self._entity.data.joint_pos[:, self._body_joint_ids]
+      q_target = self._target_smoother.step(q_target, q_current=q_cur)
+    self._last_q_target[:] = q_target
     self._entity.set_joint_position_target(q_target, joint_ids=self._body_joint_ids)
 
     is_post = self.is_post_handoff

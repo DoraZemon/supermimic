@@ -78,6 +78,8 @@ class EvalE2EVisionConfig:
 
   num_envs: int = 32
   human_noise_scale: float = 1.0
+  speed_scale_min: float = 1.0
+  speed_scale_max: float = 1.0
   episode_length_s: float = 30.0
   seed: int = 42
   device: str = "cuda:0"
@@ -90,6 +92,11 @@ class EvalE2EVisionConfig:
   use_vision_phase_handoff: bool = False
   use_vision_grasp_latch: bool = False
   use_vision_release_latch: bool = False
+  upper_ema: float = 1.0
+  lower_ema: float = 1.0
+  upper_max_vel_rad_s: float = 0.0
+  lower_max_vel_rad_s: float = 0.0
+  residual_ema: float = 1.0
   depth_noise: DepthNoiseCfg = DepthNoiseCfg()
   mount_position_m: float = 0.0
   mount_angle_deg: float = 0.0
@@ -167,6 +174,7 @@ def _make_e2e_vision_env(
       handoff_min_lift_m=cfg.handoff_min_lift_m,
       transit_upper_scale=0.50,
       skill1_alpha_upper=0.60,
+      speed_scale_range=(cfg.speed_scale_min, cfg.speed_scale_max),
     )
     env_cfg.scene.num_envs = cfg.num_envs
   else:
@@ -264,6 +272,28 @@ def _eval_mode(
   tbl_a_cnt = torch.zeros(num_envs, device=device)
   tbl_b_cnt = torch.zeros(num_envs, device=device)
   step_counts = torch.zeros(num_envs, device=device)
+
+  # Joint motion vigor metrics (upper-body joints)
+  import re
+
+  from supermimic.tasks.basket.copilot import _LOWER_BODY_PATTERNS
+
+  upper_idx_local = torch.tensor(
+    [
+      i
+      for i, n in enumerate(action_term._body_joint_names)
+      if not any(re.fullmatch(pat, n) for pat in _LOWER_BODY_PATTERNS)
+    ],
+    device=device,
+    dtype=torch.long,
+  )
+  upper_joint_ids = action_term._body_joint_ids[upper_idx_local]
+  upper_qd_sq_sum = torch.zeros(num_envs, device=device)
+  upper_qd_peak = torch.zeros(num_envs, device=device)
+  upper_qdd_sq_sum = torch.zeros(num_envs, device=device)
+  upper_dq_tgt_sum = torch.zeros(num_envs, device=device)
+  prev_upper_qd: torch.Tensor | None = None
+  prev_upper_q_tgt: torch.Tensor | None = None
 
   palm_id = env.scene["robot"].site_names.index("right_palm_grasp")
   handle_id = env.scene["basket"].site_names.index("basket_handle_center")
@@ -476,6 +506,22 @@ def _eval_mode(
     tbl_a_cnt = tbl_a_cnt + active.float() * (sensor_a.data.found > 0).any(dim=-1).float()
     tbl_b_cnt = tbl_b_cnt + active.float() * (sensor_b.data.found > 0).any(dim=-1).float()
     step_counts = step_counts + active.float()
+
+    upper_qd = robot.data.joint_vel[:, upper_joint_ids]
+    upper_q_tgt = action_term._last_q_target[:, upper_idx_local]
+    upper_qd_sq_sum = upper_qd_sq_sum + active.float() * (upper_qd ** 2).mean(dim=-1)
+    upper_qd_peak = torch.where(
+      active, torch.maximum(upper_qd_peak, upper_qd.abs().max(dim=-1).values), upper_qd_peak
+    )
+    if prev_upper_qd is not None:
+      qdd = (upper_qd - prev_upper_qd) / env.step_dt
+      upper_qdd_sq_sum = upper_qdd_sq_sum + active.float() * (qdd ** 2).mean(dim=-1)
+    if prev_upper_q_tgt is not None:
+      dq_tgt = (upper_q_tgt - prev_upper_q_tgt).abs().mean(dim=-1)
+      upper_dq_tgt_sum = upper_dq_tgt_sum + active.float() * dq_tgt
+    prev_upper_qd = upper_qd.clone()
+    prev_upper_q_tgt = upper_q_tgt.clone()
+
     fell_mask = fell_mask | (active & env.termination_manager.get_term("fell_over"))
     drop_mask = drop_mask | (active & env.termination_manager.get_term("basket_dropped"))
 
@@ -492,12 +538,17 @@ def _eval_mode(
         displayed_depth = depth if mode == 'vision' else cam_sensor.data.depth
         d0 = displayed_depth[0, :, :, 0].detach().cpu().numpy()
         cutoff = s2_max_d if bool(action_term.is_post_handoff[0].item()) else s1_max_d
+        spd_tag = (
+          f" | spd={float(action_term._env_speed_scale[0].item()):.2f}x"
+          if hasattr(action_term, "_env_speed_scale")
+          else ""
+        )
         frames.append(
           _compose_side_by_side(
             third_person=tp_frame,
             depth_hw=d0,
             cutoff_m=cutoff,
-            left_title=f"{mode.upper()} | t={step_idx*0.02:5.2f}s | {phase} | xy={xy_err[0].item():.3f}m",
+            left_title=f"{mode.upper()}{spd_tag} | t={step_idx*0.02:5.2f}s | {phase} | xy={xy_err[0].item():.3f}m",
             right_title=f"Policy Input: Head D435i Depth 64x64 (0.15-{cutoff:.1f}m)",
           )
         )
@@ -541,6 +592,10 @@ def _eval_mode(
     "tbl_b_cnt": float((tbl_b_cnt / safe_steps).mean().item()),
     "fell": float(fell_mask.float().mean().item()),
     "drop": float(drop_mask.float().mean().item()),
+    "upper_qd_rms": float(torch.sqrt(upper_qd_sq_sum / safe_steps).mean().item()),
+    "upper_qd_peak": float(upper_qd_peak.mean().item()),
+    "upper_qdd_rms": float(torch.sqrt(upper_qdd_sq_sum / safe_steps).mean().item()),
+    "upper_dq_tgt": float((upper_dq_tgt_sum / safe_steps).mean().item()),
   }
 
 
@@ -565,7 +620,8 @@ def main(cfg: EvalE2EVisionConfig) -> None:
 
   print(
     f"\n=== E2E Vision Copilot Evaluation "
-    f"(num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, seed={cfg.seed}, "
+    f"(num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, "
+    f"speed=[{cfg.speed_scale_min:.2f},{cfg.speed_scale_max:.2f}], seed={cfg.seed}, "
     f"S1={v_s1[1]}, S2={v_s2[1]}) ==="
   )
   header = (
@@ -600,9 +656,14 @@ def main(cfg: EvalE2EVisionConfig) -> None:
       need_rgb=need_rgb,
       record_video=cfg.record_video,
     )
+    act_term = env.action_manager.get_term("body_residual")
+    assert isinstance(act_term, ResidualTeleopE2EBodyAction)
+    act_term.cfg.upper_ema = cfg.upper_ema
+    act_term.cfg.lower_ema = cfg.lower_ema
+    act_term.cfg.upper_max_vel_rad_s = cfg.upper_max_vel_rad_s
+    act_term.cfg.lower_max_vel_rad_s = cfg.lower_max_vel_rad_s
+    act_term.cfg.residual_ema = cfg.residual_ema
     if mode == "vision":
-      act_term = env.action_manager.get_term("body_residual")
-      assert isinstance(act_term, ResidualTeleopE2EBodyAction)
       act_term.cfg.use_vision_spatial_gate = cfg.zero_privilege or cfg.use_vision_spatial_gate
       act_term.cfg.use_vision_phase_handoff = cfg.zero_privilege or cfg.use_vision_phase_handoff
       act_term.cfg.use_vision_grasp_latch = cfg.zero_privilege or cfg.use_vision_grasp_latch
@@ -630,6 +691,12 @@ def main(cfg: EvalE2EVisionConfig) -> None:
       f"{r['enter_s2_succ']*100:6.1f}% | {r['place_succ']*100:7.1f}% | "
       f"{r['retreat_succ']*100:6.1f}% | {xy_s} | {r['tbl_a_cnt']*100:6.2f}% | "
       f"{r['tbl_b_cnt']*100:6.2f}% | {r['fell']*100:4.1f}% | {r['drop']*100:4.1f}%"
+    )
+    print(
+      f"  [VIGOR {mode}] upper_qd_rms={r['upper_qd_rms']:.3f} rad/s | "
+      f"upper_qd_peak={r['upper_qd_peak']:.2f} rad/s | "
+      f"upper_qdd_rms={r['upper_qdd_rms']:.2f} rad/s^2 | "
+      f"mean_|dq_tgt|={r['upper_dq_tgt']:.4f} rad"
     )
     env.close()
 

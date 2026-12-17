@@ -15,6 +15,7 @@ Layer hierarchy:
 """
 
 from .control import (
+  JointTargetSmoother,
   OneWayDwellLatch,
   VisionEstimateEMA,
   compose_residual_action,
@@ -49,6 +50,7 @@ __all__ = [
   "G1_HEAD_CAM_PARENT_BODY",
   "G1_HEAD_CAM_PITCH_DEG",
   "G1_HEAD_CAM_POS",
+  "JointTargetSmoother",
   "OneWayDwellLatch",
   "RunningNormalizer",
   "VisionEstimateEMA",
