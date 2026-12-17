@@ -70,6 +70,8 @@ class TrainPlaceVisionStudentConfig:
   mount_position_m: float = 0.0
   mount_angle_deg: float = 0.0
   scene_variation: bool = False
+  speed_scale_min: float = 1.0
+  speed_scale_max: float = 1.0
   cam_pitch_deg: float = G1_HEAD_CAM_PITCH_DEG
   cam_fovy_deg: float = G1_HEAD_CAM_FOVY_DEG
 
@@ -109,6 +111,7 @@ def _make_skill2_vision_env(cfg: TrainPlaceVisionStudentConfig) -> ManagerBasedR
       morphmimic_pt_path=cfg.morphmimic_pt_path,
       copilot_enabled=True,
       human_noise_scale=cfg.human_noise_scale,
+      speed_scale_range=(cfg.speed_scale_min, cfg.speed_scale_max),
     )
     env_cfg.scene.num_envs = cfg.num_envs
     env_cfg.observations["actor"].enable_corruption = False

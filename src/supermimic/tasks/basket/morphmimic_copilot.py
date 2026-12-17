@@ -164,6 +164,8 @@ class ResidualMorphMimicBodyActionCfg(ActionTermCfg):
   gate_dist_on: float = 0.30
   gate_dist_off: float = 0.45
   copilot_enabled: bool = True
+  speed_scale_range: tuple[float, float] = (1.0, 1.0)
+  """Per-env uniform randomization range ``(min, max)`` for Stage 1 motion speed."""
   human_cfg: SyntheticHumanCfg = field(
     default_factory=lambda: SyntheticHumanCfg(
       standoff_offset_y=0.42,
@@ -233,6 +235,22 @@ class ResidualMorphMimicBodyAction(ActionTerm):
     self._residual_actions = torch.zeros(self.num_envs, 29, device=self.device)
     self._base_actions = torch.zeros(self.num_envs, 29, device=self.device)
     self._total_actions = torch.zeros(self.num_envs, 29, device=self.device)
+    self._env_speed_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
+
+  def _sample_speed_scale(self, env_ids: torch.Tensor | slice | None) -> None:
+    lo, hi = float(self.cfg.speed_scale_range[0]), float(self.cfg.speed_scale_range[1])
+    if env_ids is None or isinstance(env_ids, slice):
+      if hi > lo:
+        self._env_speed_scale.uniform_(lo, hi)
+      else:
+        self._env_speed_scale.fill_(lo)
+    else:
+      if hi > lo:
+        self._env_speed_scale[env_ids] = torch.empty(
+          len(env_ids), dtype=torch.float32, device=self.device
+        ).uniform_(lo, hi)
+      else:
+        self._env_speed_scale[env_ids] = lo
 
   # --- Public properties matching ResidualTeleopBodyAction ---
 
@@ -308,6 +326,7 @@ class ResidualMorphMimicBodyAction(ActionTerm):
       self._hist.reset(env_ids)
     self._human.reset(env_ids)
     self._grasp.reset(env_ids)
+    self._sample_speed_scale(env_ids)
 
   def process_actions(self, actions: torch.Tensor) -> None:
     self._raw_actions[:] = actions
@@ -346,6 +365,7 @@ class ResidualMorphMimicBodyAction(ActionTerm):
       handle_pos_w=handle_pos_w,
       basket_quat_w=basket_quat_w,
       grasp_latched=self._grasp.latched,
+      speed_scale=self._env_speed_scale,
     )
 
     q_c = self._entity.data.joint_pos[:, self._body_joint_ids]
@@ -405,6 +425,8 @@ class ResidualMorphMimicPlaceBodyActionCfg(ActionTermCfg):
   table_b_gate_dist_off: float = 0.45
   direct_contact_gate: float = 1.0
   copilot_enabled: bool = True
+  speed_scale_range: tuple[float, float] = (1.0, 1.0)
+  """Per-env uniform randomization range ``(min, max)`` for Stage 1 motion speed."""
   human_cfg: SyntheticPlaceHumanCfg = field(
     default_factory=lambda: SyntheticPlaceHumanCfg(
       walk_kp_xy=1.5,
@@ -471,6 +493,22 @@ class ResidualMorphMimicPlaceBodyAction(ActionTerm):
     self._residual_actions = torch.zeros(self.num_envs, 29, device=self.device)
     self._base_actions = torch.zeros(self.num_envs, 29, device=self.device)
     self._total_actions = torch.zeros(self.num_envs, 29, device=self.device)
+    self._env_speed_scale = torch.ones(self.num_envs, dtype=torch.float32, device=self.device)
+
+  def _sample_speed_scale(self, env_ids: torch.Tensor | slice | None) -> None:
+    lo, hi = float(self.cfg.speed_scale_range[0]), float(self.cfg.speed_scale_range[1])
+    if env_ids is None or isinstance(env_ids, slice):
+      if hi > lo:
+        self._env_speed_scale.uniform_(lo, hi)
+      else:
+        self._env_speed_scale.fill_(lo)
+    else:
+      if hi > lo:
+        self._env_speed_scale[env_ids] = torch.empty(
+          len(env_ids), dtype=torch.float32, device=self.device
+        ).uniform_(lo, hi)
+      else:
+        self._env_speed_scale[env_ids] = lo
 
   # --- Public properties matching ResidualTeleopPlaceBodyAction ---
 
@@ -567,6 +605,7 @@ class ResidualMorphMimicPlaceBodyAction(ActionTerm):
     )
     self._human.reset(env_ids, init_rarm_q=q_rarm_carry)
     self._release.reset(env_ids)
+    self._sample_speed_scale(env_ids)
 
   def process_actions(self, actions: torch.Tensor) -> None:
     self._raw_actions[:] = actions
@@ -616,6 +655,7 @@ class ResidualMorphMimicPlaceBodyAction(ActionTerm):
       release_palm_pos_w=self._release.release_palm_pos_w,
       retreat_dir_w=self._release.retreat_dir_w,
       time_since_release=self._release.time_since_release,
+      speed_scale=self._env_speed_scale,
     )
 
     q_c = self._entity.data.joint_pos[:, self._body_joint_ids]
@@ -730,6 +770,7 @@ def g1_basket_morphmimic_copilot_v1_env_cfg(
   morphmimic_pt_path: str | None = None,
   copilot_enabled: bool = True,
   human_noise_scale: float = 1.0,
+  speed_scale_range: tuple[float, float] = (1.0, 1.0),
 ) -> ManagerBasedRlEnvCfg:
   """Skill 1 env cfg backed by frozen MorphMimic v0.1 (`motion` interface)."""
   cfg = g1_basket_copilot_v1_env_cfg(
@@ -755,6 +796,7 @@ def g1_basket_morphmimic_copilot_v1_env_cfg(
       alpha_upper=0.60,
       alpha_lower=0.10,
       copilot_enabled=copilot_enabled,
+      speed_scale_range=speed_scale_range,
       human_cfg=SyntheticHumanCfg(
         standoff_offset_y=0.36,
         walk_kp_xy=2.0,
@@ -790,6 +832,7 @@ def g1_basket_morphmimic_place_copilot_v1_env_cfg(
   morphmimic_pt_path: str | None = None,
   copilot_enabled: bool = True,
   human_noise_scale: float = 1.0,
+  speed_scale_range: tuple[float, float] = (1.0, 1.0),
 ) -> ManagerBasedRlEnvCfg:
   """Skill 2 env cfg backed by frozen MorphMimic v0.1 (`motion` interface)."""
   cfg = g1_basket_place_copilot_v1_env_cfg(
@@ -826,6 +869,7 @@ def g1_basket_morphmimic_place_copilot_v1_env_cfg(
       handle_site_name="basket_handle_center",
       morphmimic_pt_path=morphmimic_pt_path,
       copilot_enabled=copilot_enabled,
+      speed_scale_range=speed_scale_range,
       human_cfg=SyntheticPlaceHumanCfg(
         walk_kp_xy=1.5,
         max_vx=0.55,

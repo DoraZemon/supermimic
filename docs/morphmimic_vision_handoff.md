@@ -72,6 +72,22 @@
 - 与特权外围控制相比，干净（72.9% → 70.8%）和扰动（69.8% → 67.7%）均仅差 **2.1 个百分点**，跌倒均为 0%。主要残余差距为掉篮率略升（5–8% vs 特权 2%），后续如需继续压低可在 Student 网络中增加专门的抓握/释放就绪二分类头微调。
 - 零特权单环境对比视频（`seed=123`，全 100% 成功、桌 A/桌 B 接触 0.00%）：`videos/morphmimic_e2e_vision/morphmimic_e2e_zero_priv_clean_vision_s123.mp4`、`videos/morphmimic_e2e_vision/morphmimic_e2e_zero_priv_stress_vision_s123.mp4`（扰动下最小桌心误差 0.73 cm）。
 
+**多速度域随机化拓宽甜蜜区（`speed_scale_range=(0.75, 1.25)`，2026-12-17）**：
+- 修复 `e2e_morphmimic_copilot.py` 中 Copilot 观测 `human_teleop_goal[:, :3]` 与底座实际速度的失配，并在单技能 PPO / DAgger 接入 `speed_scale_range=(0.75, 1.25)`。
+- 新权重：
+  - Skill 1 Teacher：`logs/rsl_rl/g1_basket_copilot_v1/2026-12-17_16-20-20_morphmimic_s1_speed_dr_v1/model_1748.pt`
+  - Skill 2 Teacher：`logs/rsl_rl/g1_basket_place_copilot_v1/2026-12-17_16-29-17_morphmimic_s2_speed_dr_v1/model_1548.pt`
+  - Skill 1/2 Depth Student：`logs/vision_student/morphmimic_s{1,2}_depth_64px_s42_speed_dr_v1/best.pt`
+- 32-env 零特权 + 深度/场景扰动对照（`seed=123`，`episode_length_s=42s`，日志在 `logs/morphmimic_speed_dr_v1/`）：
+
+| 速度 | Base Only 撤手 | Speed-DR State Teacher（EnterS2 / 撤手 / 掉篮） | Speed-DR Zero-Priv Vision（EnterS2 / 撤手 / 桌 A 接触 / 掉篮） |
+|---:|---:|---:|---:|
+| **`0.75×`** | 0.0% | 75.0% / **53.1%** / 0.0% | 71.9% / **46.9%** / 0.02% / **3.1%** |
+| **`1.00×`** | 0.0% | 100.0% / **68.8%** / 9.4% | 87.5% / **71.9%** / 0.03% / **6.2%** |
+| **`1.25×`** | 0.0% | 93.8% / **37.5%** / 9.4% | 62.5% / **21.9%** / **1.52%**（原 7.80%）/ **9.4%**（原 34.4%） |
+
+- 三档速度零特权 + 扰动全成功展示视频：`videos/morphmimic_e2e_vision/morphmimic_e2e_speed_dr_zero_priv_spd075_vision_s123.mp4`、`morphmimic_e2e_speed_dr_zero_priv_spd100_vision_s123.mp4`、`morphmimic_e2e_speed_dr_zero_priv_spd125_vision_s789.mp4`。
+
 ## 1. 更新实验室已有工作区
 
 在**实验室主机**进入已有 `supermimic` Git 仓库（`git remote -v` 的 `origin` 应为 `DoraZemon/supermimic`），执行：

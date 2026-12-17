@@ -524,6 +524,7 @@ class SyntheticHumanMotionOperator:
     handle_pos_w: torch.Tensor,
     basket_quat_w: torch.Tensor,
     grasp_latched: torch.Tensor,
+    speed_scale: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     goal_21d = self._teleop.step(
       pelvis_pos_w=pelvis_pos_w,
@@ -532,11 +533,14 @@ class SyntheticHumanMotionOperator:
       basket_quat_w=basket_quat_w,
       grasp_latched=grasp_latched,
     )
+    if speed_scale is not None:
+      goal_21d[:, :3] = goal_21d[:, :3] * speed_scale.unsqueeze(-1)
     goal_670d = self._adapter.compute(
       goal_21d=goal_21d,
       pelvis_pos_w=pelvis_pos_w,
       pelvis_quat_w=pelvis_quat_w,
       robot_anchor_quat_w=robot_anchor_quat_w,
+      speed_scale=speed_scale,
     )
     return goal_21d, goal_670d
 
@@ -594,6 +598,7 @@ class SyntheticPlaceHumanMotionOperator:
     release_palm_pos_w: torch.Tensor,
     retreat_dir_w: torch.Tensor,
     time_since_release: torch.Tensor,
+    speed_scale: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     goal_21d = self._teleop.step(
       pelvis_pos_w=pelvis_pos_w,
@@ -604,10 +609,13 @@ class SyntheticPlaceHumanMotionOperator:
       retreat_dir_w=retreat_dir_w,
       time_since_release=time_since_release,
     )
+    if speed_scale is not None:
+      goal_21d[:, :3] = goal_21d[:, :3] * speed_scale.unsqueeze(-1)
     goal_670d = self._adapter.compute(
       goal_21d=goal_21d,
       pelvis_pos_w=pelvis_pos_w,
       pelvis_quat_w=pelvis_quat_w,
       robot_anchor_quat_w=robot_anchor_quat_w,
+      speed_scale=speed_scale,
     )
     return goal_21d, goal_670d

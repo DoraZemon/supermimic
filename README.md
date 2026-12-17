@@ -7,7 +7,7 @@ SuperMimic trains a humanoid whole-body motion tracker with one differentiable w
 本实验分支（`experiment/basket-v1`）聚焦 **Unitree G1 (29-DoF) + Dex3-1** 全身移动操作残差副驾（Humanoid Residual Copilot），已完成：
 1. **Stage 1 v2 对称遥操底座 → Stage 2 双技能 → E2E 端到端串联**（64-env 最高 `92.2%` 全程成功率）；
 2. **路线 B 头部第一视角纯深度视觉蒸馏（D435i `64×64` Depth-only Online DAgger）**（未见种子 `seed=123` 端到端 `82.8%`，追平上帝视角 Teacher `81.2%`）；
-3. **MorphMimic `v0.1` 冻结底座 + 扰动加固与零特权深度视觉副驾**：已完成合成 D435i 深度/场景扰动重训、E2E 交接对齐与零特权外围控制（`--zero-privilege`）。3 种子 96 回合全程退手成功率：**干净 70.8% / 扰动 67.7%**（跌倒 `0%`），详见[视觉实验交接](docs/morphmimic_vision_handoff.md)。
+3. **MorphMimic `v0.1` 冻结底座 + 深度/场景/多速度加固与零特权深度视觉副驾**：已完成合成 D435i 深度/场景扰动重训、E2E 交接对齐、零特权外围控制（`--zero-privilege`）及 `0.75×–1.25×` 多速度域随机化（Speed-DR）拓宽甜蜜区。3 种子 96 回合零特权全程退手成功率：**干净 70.8% / 扰动 67.7%**；Speed-DR 新权重在 `1.00×` 达 **`71.9%`**、`0.75×` 翻倍至 **`46.9%`**、`1.25×` 掉篮率骤降 73%（`34.4% → 9.4%`），详见[视觉实验交接](docs/morphmimic_vision_handoff.md)。
 4. **跨任务模块化内核（`src/supermimic/copilot/`）**：已将空间门控、有界残差合成、EMA 滤波、单向停留锁存、D435i 深度扰动流与通用视觉 Student 网络抽离为任务无关核心包，支持新任务零改动复用 L0–L2。
 
 - 模块化与跨任务迁移架构：[docs/copilot_modular_architecture.md](docs/copilot_modular_architecture.md)

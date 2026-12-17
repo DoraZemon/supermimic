@@ -168,10 +168,11 @@ class ResidualMorphMimicE2EBodyAction(ResidualTeleopE2EBodyAction):
     pelvis_quat_w = self._entity.data.body_link_quat_w[:, self._pelvis_body_id]
     anchor_quat_w = self._entity.data.body_link_quat_w[:, self._anchor_body_id]
 
-    scaled_goal = self._human_goal.clone()
-    scaled_goal[:, :3] = scaled_goal[:, :3] * self._env_speed_scale.unsqueeze(-1)
+    # Keep Copilot's observed human_teleop_goal[:, :3] aligned with the actual
+    # speed-scaled velocity command sent to the MorphMimic base.
+    self._human_goal[:, :3] = self._human_goal[:, :3] * self._env_speed_scale.unsqueeze(-1)
     goal_670d = self._mm_adapter.compute(
-      goal_21d=scaled_goal,
+      goal_21d=self._human_goal,
       pelvis_pos_w=pelvis_pos_w,
       pelvis_quat_w=pelvis_quat_w,
       robot_anchor_quat_w=anchor_quat_w,

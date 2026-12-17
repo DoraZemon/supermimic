@@ -1,8 +1,8 @@
 # Unitree G1 + Dex3-1 + D435i 零特权视觉副驾真机部署指南
 
-更新日期：2026-12-15  
-适用代码分支：`experiment/basket-v1`（`bffadf7` 及之后）  
-前置验收基线：详见 [MorphMimic 视觉实验交接](morphmimic_vision_handoff.md)（3 种子 96 回合零特权 E2E：干净 `70.8%`、深度+场景扰动 `67.7%`，跌倒 `0%`）
+更新日期：2026-12-17  
+适用代码分支：`experiment/basket-v1`  
+前置验收基线：详见 [MorphMimic 视觉实验交接](morphmimic_vision_handoff.md)（3 种子 96 回合零特权 E2E：干净 `70.8%`、深度+场景扰动 `67.7%`；Speed-DR `0.75–1.25×` 零特权扰动 `seed=123`：`0.75× 46.9%` / `1.00× 71.9%` / `1.25× 掉篮率降至 9.4%`）
 
 ---
 
@@ -19,10 +19,13 @@ $$
 | 组件 | 推荐权重路径 | 输入 | 输出 |
 | :--- | :--- | :--- | :--- |
 | **Stage 1 全身底座**（冻结 MorphMimic `v0.1` `action_motion`） | `checkpoints/morphmimic_v01/morphmimic_g1_motion.pt` | `930D` 本体 10 帧历史 + `670D` 未来 10 帧运动目标 | `29D` 身体基础动作 $a_t^{\text{base}}$ |
-| **Skill 1 视觉副驾**（桌 A 抓取提举，扰动加固版） | `logs/vision_student/morphmimic_s1_depth_64px_s42_depth_scene_v1/best.pt` | `1×64×64` 深度图（`0.15–1.50 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `10D` 辅助几何估计 `priv1_pred` |
-| **Skill 2 视觉副驾**（桌 B 居中放置与两步退手，扰动加固版） | `logs/vision_student/morphmimic_s2_depth_64px_s42_depth_scene_v1/best.pt` | `1×64×64` 深度图（`0.15–1.80 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `18D` 辅助几何估计 `priv2_pred` |
+| **Skill 1 视觉副驾**（桌 A 抓取提举，深度+场景+多速度加固版） | `logs/vision_student/morphmimic_s1_depth_64px_s42_speed_dr_v1/best.pt` | `1×64×64` 深度图（`0.15–1.50 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `10D` 辅助几何估计 `priv1_pred` |
+| **Skill 2 视觉副驾**（桌 B 居中放置与两步退手，深度+场景+多速度加固版） | `logs/vision_student/morphmimic_s2_depth_64px_s42_speed_dr_v1/best.pt` | `1×64×64` 深度图（`0.15–1.80 m`）+ `172D` 本体/遥操向量 | `29D` 残差 $\Delta a_t$ + `18D` 辅助几何估计 `priv2_pred` |
 
-> **注意**：`best.pt` 权重文件不随 Git 同步。部署前请确保两套 `depth_scene_v1` 权重与 `morphmimic_g1_motion.pt` 已同步至部署主机。
+> **注意**：`best.pt` 权重文件不随 Git 同步。部署前请确保两套 `speed_dr_v1` 权重（或固定速度备选 `depth_scene_v1`）与 `morphmimic_g1_motion.pt` 已同步至部署主机。
+> **推理平滑与遥操速度注意**（2026-12-17 实测结论）：
+> - **不要对总目标 `q_target` 外挂重度低通滤波**：原始 `raw` 输出平均单拍变化仅 `0.0084 rad`（~0.48°/步）、上肢速度 RMS `0.37 rad/s`，已足够平顺；训练后外挂重度滤波会破坏底座闭环相位裕度，反而引发过冲和碰桌。
+> - **遥操速度建议做死区映射与上限保护**：避开 MorphMimic 底座极低速（`≤0.50×`）迈步死区，将人类有效行走速度映射到 `0.75×–1.15×` 区间，并保证喂给底座与 Copilot 的 `human_teleop_goal[:, :3]` 完全一致。
 
 ---
 
