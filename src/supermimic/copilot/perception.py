@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
-from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
-from mjlab.sensor import CameraSensorCfg
-from mjlab.sensor.camera_sensor import CameraDataType
-from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
+
+if TYPE_CHECKING:
+  from mjlab.sensor import CameraSensorCfg
+  from mjlab.sensor.camera_sensor import CameraDataType
 
 VisionModality = Literal["depth", "rgbd", "rgb", "blind"]
 
@@ -27,9 +27,10 @@ G1_HEAD_CAM_PITCH_DEG: float = 47.6
 G1_HEAD_CAM_FOVY_DEG: float = 58.0
 
 
-@requires_model_fields("cam_pos", "cam_quat")
 def jitter_head_mount(env, env_ids, position_m: float, angle_deg: float) -> None:
   """Randomize head camera mount extrinsics per episode for Sim2Real robustness."""
+  from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
+
   if env_ids is None:
     env_ids = torch.arange(env.num_envs, device=env.device)
   cam = env.scene.sensors[G1_HEAD_CAM_NAME].camera_idx
@@ -47,8 +48,10 @@ def add_mount_jitter(env_cfg, position_m: float, angle_deg: float) -> None:
   if position_m < 0 or angle_deg < 0:
     raise ValueError("Mount perturbation limits must be nonnegative")
   if position_m or angle_deg:
+    from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
+
     env_cfg.events["camera_mount"] = EventTermCfg(
-      func=jitter_head_mount,
+      func=requires_model_fields("cam_pos", "cam_quat")(jitter_head_mount),
       mode="reset",
       params={"position_m": position_m, "angle_deg": angle_deg},
     )
@@ -112,6 +115,8 @@ def make_g1_head_camera_cfg(
   enabled_geom_groups: tuple[int, ...] = (0, 1, 2),
 ) -> CameraSensorCfg:
   """Create a ``CameraSensorCfg`` for G1's head-mounted egocentric D435i camera."""
+  from mjlab.sensor import CameraSensorCfg
+
   return CameraSensorCfg(
     name=name,
     parent_body=G1_HEAD_CAM_PARENT_BODY,

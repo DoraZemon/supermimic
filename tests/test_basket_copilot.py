@@ -303,6 +303,7 @@ def test_copilot_env_cpu_smoke_and_ablation(tmp_path: Path) -> None:
   try:
     term = env.action_manager.get_term("body_residual")
     assert isinstance(term, ResidualTeleopBodyAction)
+    assert term._grasp.step_dt == env.physics_dt
     # Verify asymmetric alpha: 12 leg joints = 0.10, 17 upper+waist joints = 0.35
     assert int((term.alpha == 0.10).sum().item()) == 12
     assert int((term.alpha == 0.35).sum().item()) == 17

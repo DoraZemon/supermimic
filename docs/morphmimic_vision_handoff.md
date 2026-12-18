@@ -1,4 +1,33 @@
-# MorphMimic 视觉实验交接 · 2026-12-09
+# MorphMimic 视觉实验交接 · 2026-12-18
+
+<a id="timing"></a>
+
+## 抓握子步修复与 Speed-DR 复测
+
+原 E2E 在每个 5 ms 物理子步累加 20 ms，60 ms 抓握停留与 200 ms 闭合斜坡实际只需 15/50 ms。现统一按 `physics_dt` 累加。释放控制原本已按物理周期计时。抓握停留与闭合斜坡分别通过 `--vision-grasp-dwell-s` 和 `--grasp-ramp-s` 配置，均用秒。单测覆盖 decimation 2/4、连续就绪中断、遮挡与单环境重置。
+
+RTX 5080，发布版 Speed-DR，`--vision-only --zero-privilege`，速度 1.00×、遥操噪声 1.0、42 s、交接高度 0.045 m，开启深度、外参和场景扰动。每个种子 32 回合，成功指放置并退手。[可复现命令](../release_weights/morphmimic_basket_v1/README.md)。下表 15/50 仅用于模拟旧等效时序，未恢复错误的计时实现。
+
+| 停留 / 闭合（ms） | 成功数（123 / 456 / 789） | 进入 Skill 2 | 完成放置并退手 | 掉篮 | 跌倒 |
+|---|---|---:|---:|---:|---:|
+| 15 / 50 | 24 / — / — | 29/32 | 24/32（75.0%） | 4/32 | 0/32 |
+| 40 / 120 | 25 / 21 / 19 | 79/96 | 65/96（67.7%） | 9/96 | 0/96 |
+| 60 / 120 | 23 / 19 / 15 | 77/96 | 57/96（59.4%） | 7/96 | 0/96 |
+| 60 / 200 | 20 / 22 / 17 | 77/96 | 59/96（61.5%） | 10/96 | 0/96 |
+
+共 320 回合。三组多种子对照中，40/120 ms 的退手成功数最高，比 60/200 ms 多 6 个回合。60/120 ms 掉篮总数最低，但 seed 789 有 5 次掉篮。短停留的 15/50 ms 仅跑单种子，不宜直接与 96 回合汇总比较。60/200 ms 在 seed 456 出现求解器达到 20 次迭代上限的提示，未更改仿真约束。
+
+本次保留 60/200 ms 作为修正时钟后的配置基准。建议将 40/120 ms 与 60/120 ms 带入真实传感器影子回放，结合实际手指闭合耗时、抓握误触发与延迟再决定。任何一组都没有实机验收，禁止依据单个成功率直接启用自动带载搬运。
+
+### 参考帧与独立推理
+
+`release_weights/morphmimic_basket_v1/reference.npz` 保存严格 FP32、seed 123、单环境、60/200 ms 轨迹的 8 个参考帧，索引从 0 开始（0、80、159、167、360、567、710、878）。本回合进入桌 B 阶段后掉篮，保留其输入用于验证仿真失败状态下的数值一致性。采集工具跳过自动重置的终止帧。参考数据只检验网络推理，不作为成功视频或成功率样本。
+
+- 首次使用默认 cuDNN TF32 录制时，CPU 首帧动作最大差约 2.78e-4。采集模式和 GPU 自检现禁用 TF32，普通时序评测保留原设置。不可由单回合成败推断 TF32 对成功率的影响。
+- 同一严格 FP32 轨迹的 879 个有效帧，CPU 验证三网络最大绝对误差 4.77e-6。8 帧样本在本机 CUDA 重放最大差为 0，三个 ONNX 图经 ReferenceEvaluator 检验最大差 9.54e-7。以上均未验证 SDK、关节控制闭环或真机时延。
+- 归档位于训练机 `~/data/` 下的 `basket-timing.3n5YfM/`、`basket-timing.DWZBkN/`、`basket-timing.exgNvB/`（对照日志）与 `basket-timing.p7TjO2/`（严格 FP32 轨迹、去除终止帧的 `nonterminal.npz` 与 ONNX）。Git 只附小型参考样本和导出工具。
+
+## 以下为 12 月 9–17 日历史记录（旧抓握时序）
 
 冻结 MorphMimic `v0.1` 的 `motion` 底座，以抓取、放置两个状态副驾为 Teacher，分别用 Online DAgger 蒸馏 64×64 头部深度 Student。Student 使用深度、本体和遥操指令替代策略输入中的果篮和桌面真值；外围抓放锁存、空间门控和阶段切换仍使用仿真信息。
 
@@ -48,7 +77,7 @@
 - **即使把 Skill 2 换成拥有精确真值的 State Teacher，进入后成功率也只从 67.5% 升至 71.1%（+3.6%，仅多 3 个回合）**，失败结构与 Vision Student 高度一致。说明大部分 Skill 2 失败并非纯视觉蒸馏损失，而是 **E2E 入场/下放控制与 Teacher 上限本身的瓶颈**（失败回合的 `entry_dy_m` 普遍偏小，且卡在最后 2–3 cm 水平对准与 1–3 cm 垂直下放）。
 - Vision Student 在最接近桌心时刻确实存在感知与动作误差放大（成功 vs 失败中位数：`b2t_xy_err` 6.8 cm vs 10.1 cm，`dz_err` 1.9 cm vs 2.5 cm，`act_mse` 0.041 vs 0.097），但这只解释了约 3–4 个百分点的差距。
 
-**路线 A 交接对齐修复与正式复测**（[e2e_morphmimic_copilot.py](src/supermimic/tasks/basket/e2e_morphmimic_copilot.py) 对齐 `ls_iterations=40`、`max_carry_s=5.5`、`transit_target=(1.68, 0.50)`、`transit_entry_radius=0.24`、`transit_fallback_min_x=1.50`、`transit_facing_yaw_tol=0.20`，不改变 Skill 2 遥操分布；逐回合记录在 `logs/morphmimic_depth_scene_v1/route_a_aligned/`）：
+**路线 A 交接对齐修复与正式复测**（[e2e_morphmimic_copilot.py](../src/supermimic/tasks/basket/e2e_morphmimic_copilot.py) 对齐 `ls_iterations=40`、`max_carry_s=5.5`、`transit_target=(1.68, 0.50)`、`transit_entry_radius=0.24`、`transit_fallback_min_x=1.50`、`transit_facing_yaw_tol=0.20`，不改变 Skill 2 遥操分布；逐回合记录在 `logs/morphmimic_depth_scene_v1/route_a_aligned/`）：
 
 | 条件与模式（96 回合 = 123/456/789 各 32） | 进入 Skill 2 | 完成放置并撤手（123 / 456 / 789） | 合计 | 进入 S2 后成功率 | 桌 B 接触率均值 | 掉篮 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -59,7 +88,7 @@
 
 与修复前同权重相比，Vision Student 在干净条件下由 64/96（66.7%）提升至 **70/96（72.9%）**，在扰动条件下由 58/96（60.4%）提升至 **67/96（69.8%，+9.4 个百分点）**，且在两种条件下均已追平 `S1 Vision + S2 State Teacher`。
 
-**零特权控制改造与验证**（[e2e_copilot.py](src/supermimic/tasks/basket/e2e_copilot.py) 新增 4 个独立开关及一键 `--zero-privilege`）：
+**零特权控制改造与验证**（[e2e_copilot.py](../src/supermimic/tasks/basket/e2e_copilot.py) 新增 4 个独立开关及一键 `--zero-privilege`）：
 - 推理期外围控制完全不读取仿真果篮/桌面真值：空间门控改用 `priv1_pred[:, 0:3]` 与 `priv2_pred[:, 9:12]` 估计距离；Phase 0→1 阶段切换改用 `priv1_pred[:, 9]`（提举高度）与 `priv1_pred[:, 0:3]`；视觉抓握锁存改用 EMA 平滑后的视觉距离 + 提手轴向对齐连续 60 ms 单向锁存（避免手部遮挡误松手）；视觉释放锁存限定在 Phase 2，用 EMA 平滑后的视觉 `xy_err` / `dz` + 视觉提手水平度 + 机器人本体手腕线/角速度触发。
 - 4 级渐进消融（`logs/morphmimic_zero_priv_v1/ablation/`）：视觉空间门控 + 阶段切换几乎无损（67.2% → 65.6%）；最初直接用视觉坐标做毫米级穿拱几何判定导致抓握掉至 28.1%，改为距离+对齐单向停留锁存后立刻恢复至 **69.8%**（与特权基线持平）。
 - 完整 3 种子 `--zero-privilege` 正式结果（96 回合 = 123/456/789 各 32，日志在 `logs/morphmimic_zero_priv_v1/final_eval/`）：
@@ -104,7 +133,7 @@ git log -1 --oneline
 
 ## 2. 同步复现所需产物
 
-Git 只同步代码和文档。以下命令仍在**实验室主机的 `supermimic` 仓库根目录**执行，需能 SSH 访问 3090。`rsync -R` 会保留仓库相对路径，只传指定实验，不拉整个 `logs/`。
+当前 Speed-DR 直接拉取 Git 中的发布包即可，详见[发布说明](../release_weights/morphmimic_basket_v1/README.md)。以下仅用于复现早期版本。以下命令仍在**实验室主机的 `supermimic` 仓库根目录**执行，需能 SSH 访问 3090。`rsync -R` 会保留仓库相对路径，只传指定实验，不拉整个 `logs/`。
 
 ```bash
 rsync -avR --progress -e 'ssh -p 4102' --files-from=- \

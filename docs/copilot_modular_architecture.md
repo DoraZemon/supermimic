@@ -1,6 +1,9 @@
 # Humanoid Residual Copilot 模块化与跨任务迁移架构
 
-更新日期：2026-12-15  
+更新日期：2026-12-18
+
+部署补充见[真机指南](real_robot_deployment_guide.md)。`supermimic.copilot.motion_policy` 现在承载独立的冻结底座网络，原 `tasks/basket/morphmimic_base.py` 保留仿真绑定和兼容导出。双技能离线回放入口为 `supermimic.deploy.preflight`。下文跨任务复用指架构设计预期。当前 21D 接口的运动参考生成实现了右臂 IK，双手搬箱仍需左臂适配和跨任务验证。
+
 核心通用包：`src/supermimic/copilot/`  
 果篮任务示例：`src/supermimic/tasks/basket/`
 

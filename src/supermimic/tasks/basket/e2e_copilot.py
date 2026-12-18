@@ -304,11 +304,12 @@ class ResidualTeleopE2EBodyAction(ActionTerm):
       step_dt=env.step_dt,
       device=self.device,
     )
+    # apply_actions runs once per physics substep, including the finger ramp.
     self._grasp = AutoGraspLatchController(
       cfg=cfg.grasp_cfg,
       robot=self._entity,
       num_envs=self.num_envs,
-      step_dt=env.step_dt,
+      step_dt=env.physics_dt,
       device=self.device,
     )
 

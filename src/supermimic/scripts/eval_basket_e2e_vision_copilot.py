@@ -9,6 +9,7 @@ Compares on identical seeds:
 from __future__ import annotations
 
 import csv
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,6 +92,8 @@ class EvalE2EVisionConfig:
   use_vision_spatial_gate: bool = False
   use_vision_phase_handoff: bool = False
   use_vision_grasp_latch: bool = False
+  vision_grasp_dwell_s: float = 0.060
+  grasp_ramp_s: float = 0.200
   use_vision_release_latch: bool = False
   upper_ema: float = 1.0
   lower_ema: float = 1.0
@@ -102,6 +105,8 @@ class EvalE2EVisionConfig:
   mount_angle_deg: float = 0.0
   scene_variation: bool = False
   diagnostics_dir: Path | None = None
+  replay_path: Path | None = None
+  """Save first-world depth, network inputs and reference outputs to .npz."""
   record_video: bool = False
   video_dir: str = "videos/vision_e2e"
   video_prefix: str = "basket_e2e_vision_depth"
@@ -197,6 +202,11 @@ def _make_e2e_vision_env(
     act_cfg.skill1_human_cfg.max_wz = 0.80
     act_cfg.skill2_human_cfg.max_wz = 0.80
 
+  grasp_action = env_cfg.actions["body_residual"]
+  if not all(math.isfinite(t) and t > 0 for t in (cfg.vision_grasp_dwell_s, cfg.grasp_ramp_s)):
+    raise ValueError("Grasp dwell and ramp must be finite and positive (seconds)")
+  grasp_action.vision_grasp_dwell_s = cfg.vision_grasp_dwell_s
+  grasp_action.grasp_cfg.ramp_time_s = cfg.grasp_ramp_s
   data_types = ("rgb", "depth") if need_rgb else ("depth",)
   cam_cfg = make_g1_head_camera_cfg(
     name=G1_HEAD_CAM_NAME,
@@ -248,6 +258,7 @@ def _eval_mode(
   video_fps: int = 25,
   depth_noise: DepthNoiseCfg | None = None,
   diagnostics_dir: Path | None = None,
+  replay_path: Path | None = None,
 ) -> dict[str, float]:
   obs_dict, _ = env.reset(seed=seed)
   obs_s1 = obs_dict["skill1_actor"]
@@ -303,6 +314,7 @@ def _eval_mode(
 
   s1_net, s1_mod, _, s1_min_d, s1_max_d = v_s1
   s2_net, s2_mod, _, s2_min_d, s2_max_d = v_s2
+  replay: list[dict[str, torch.Tensor]] = []
   frames: list[np.ndarray] = []
   video_stride = max(1, round(50 / max(video_fps, 1)))
   stream = DepthStream(depth_noise, device, seed) if depth_noise and depth_noise != DepthNoiseCfg() else None
@@ -447,7 +459,22 @@ def _eval_mode(
           )
       actions = torch.where(is_post.unsqueeze(-1), a2, a1)
 
+    capture = replay_path is not None and not done_mask[0].item()
+    if capture:
+      # Camera buffers are reused by env.step. Copy before advancing physics.
+      inputs = {"depth_m": depth[0].clone(), "obs1": p1[0].clone(), "obs2": p2[0].clone()}
     obs_dict, _rew, terminated, truncated, _extras = env.step(actions)
+    # An auto-reset clears the saved base action on the terminal step.
+    if capture and not (terminated[0] | truncated[0]).item():
+      replay.append({
+        **inputs,
+        "history": action_term._mm_obs_hist[0].clone(),
+        "goal": action_term._mm_goal[0].clone(),
+        "base": action_term.base_action[0].clone(),
+        "raw1": a1[0].clone(), "aux1": priv1_pred[0].clone(),
+        "raw2": a2[0].clone(), "aux2": priv2_pred[0].clone(),
+        "phase": action_term.phase[0].clone(),
+      })
     obs_s1 = obs_dict["skill1_actor"]
     obs_s2 = obs_dict["skill2_actor"]
     assert isinstance(obs_s1, torch.Tensor) and isinstance(obs_s2, torch.Tensor)
@@ -555,6 +582,13 @@ def _eval_mode(
 
     done_mask = done_mask | dones
 
+  if replay_path is not None:
+    if not replay:
+      raise ValueError("No non-terminal reference frames captured")
+    replay_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(replay_path, **{
+      key: torch.stack([frame[key] for frame in replay]).cpu().numpy() for key in replay[0]
+    })
   if video_path is not None and frames:
     video_path.parent.mkdir(parents=True, exist_ok=True)
     media.write_video(str(video_path), frames, fps=video_fps)
@@ -600,6 +634,16 @@ def _eval_mode(
 
 
 def main(cfg: EvalE2EVisionConfig) -> None:
+  if cfg.morphmimic_pt_path is not None and not Path(cfg.morphmimic_pt_path).expanduser().is_file():
+    raise FileNotFoundError(cfg.morphmimic_pt_path)
+  if cfg.replay_path is not None and (
+    not cfg.morphmimic_pt_path or cfg.replay_path.suffix != ".npz" or cfg.replay_path.exists()
+  ):
+    raise ValueError("Replay requires a MorphMimic base and a new .npz file")
+  if cfg.replay_path is not None:
+    # CPU/ONNX parity needs IEEE FP32 convolution references, not cuDNN TF32.
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.allow_tf32 = False
   t_s1 = _load_rsl_rl_actor(cfg.skill1_teacher, obs_dim=182, action_dim=29, device=cfg.device)
   t_s2 = _load_rsl_rl_actor(cfg.skill2_teacher, obs_dim=190, action_dim=29, device=cfg.device)
   v_s1 = _load_vision_student(
@@ -615,6 +659,8 @@ def main(cfg: EvalE2EVisionConfig) -> None:
     device=cfg.device,
   )
 
+  if cfg.replay_path is not None and any(v[1:3] != ("depth", 64) for v in (v_s1, v_s2)):
+    raise ValueError("Capture expects two 64x64 depth Students")
   need_rgb = v_s1[1] in ("rgb", "rgbd") or v_s2[1] in ("rgb", "rgbd")
   image_size = v_s1[2]
 
@@ -623,6 +669,14 @@ def main(cfg: EvalE2EVisionConfig) -> None:
     f"(num_envs={cfg.num_envs}, noise={cfg.human_noise_scale}, "
     f"speed=[{cfg.speed_scale_min:.2f},{cfg.speed_scale_max:.2f}], seed={cfg.seed}, "
     f"S1={v_s1[1]}, S2={v_s2[1]}) ==="
+  )
+  print(
+    f"grasp_dwell_s={cfg.vision_grasp_dwell_s}, grasp_ramp_s={cfg.grasp_ramp_s}, "
+    f"zero_privilege={cfg.zero_privilege}, handoff_m={cfg.handoff_min_lift_m}, "
+    f"replay={cfg.replay_path}, "
+    f"episode_s={cfg.episode_length_s}, depth={cfg.depth_noise}, "
+    f"mount_m={cfg.mount_position_m}, mount_deg={cfg.mount_angle_deg}, "
+    f"scene_variation={cfg.scene_variation}"
   )
   header = (
     f"{'Mode':<26} | {'LiftSuc':>7} | {'Handoff':>7} | {'EnterS2':>7} | "
@@ -684,6 +738,7 @@ def main(cfg: EvalE2EVisionConfig) -> None:
       video_fps=cfg.video_fps,
       depth_noise=cfg.depth_noise,
       diagnostics_dir=cfg.diagnostics_dir,
+      replay_path=cfg.replay_path if mode == "vision" else None,
     )
     xy_s = f"{r['min_xy']:8.4f}" if r["min_xy"] == r["min_xy"] else "     nan"
     print(

@@ -160,10 +160,8 @@ class ResidualMorphMimicE2EBodyAction(ResidualTeleopE2EBodyAction):
     # Run parent phase machine, gates, residuals, and 21D human_goal computation;
     # parent's dummy self._base writes zeros to self._base_actions, which we immediately
     # replace with FrozenMorphMimicMotionBase(930D history, 670D goal_motion).
-    prev_base = self._base_actions.clone()
     super().process_actions(actions)
 
-    # Rebuild proprio frame with the real previous MorphMimic base action
     pelvis_pos_w = self._entity.data.body_link_pos_w[:, self._pelvis_body_id]
     pelvis_quat_w = self._entity.data.body_link_quat_w[:, self._pelvis_body_id]
     anchor_quat_w = self._entity.data.body_link_quat_w[:, self._anchor_body_id]
@@ -178,9 +176,8 @@ class ResidualMorphMimicE2EBodyAction(ResidualTeleopE2EBodyAction):
       robot_anchor_quat_w=anchor_quat_w,
       speed_scale=self._env_speed_scale,
     )
-    # Note: super().process_actions already pushed a frame using prev_base (before zeroing)
-    # because _build_stage1_obs_frame ran before self._base(...) overwrote self._base_actions.
-    del prev_base
+    # The parent pushed the previous base action to history before overwriting it.
+    self._mm_goal = goal_670d  # Last input for optional offline parity capture.
     self._base_actions[:] = self._mm_base(self._mm_obs_hist, goal_670d)
     self._total_actions[:] = self._base_actions + self._residual_actions
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mjlab.tasks  # noqa: F401
+import pytest
 import torch
 from mjlab.envs import ManagerBasedRlEnv
 
@@ -155,3 +156,37 @@ def test_e2e_handoff_zero_reset_and_seamless_gripper() -> None:
       break
     idx += dim[0]
   env.close()
+
+@pytest.mark.parametrize("decimation", [2, 4])
+def test_vision_grasp_dwell_and_ramp_use_physics_time(decimation: int) -> None:
+  cfg = g1_basket_e2e_copilot_v1_env_cfg(stage1_checkpoint_dir=None)
+  cfg.scene.num_envs = 2
+  cfg.decimation = decimation
+  env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+  try:
+    env.reset()
+    term = env.action_manager.get_term("body_residual")
+    assert isinstance(term, ResidualTeleopE2EBodyAction)
+    term.cfg.use_vision_grasp_latch = True
+    term.cfg.vision_ema_alpha = 1.0
+    assert term._grasp.step_dt == term._release.step_dt == env.physics_dt == 0.005
+    assert term.cfg.vision_grasp_dwell_s == 0.060
+    assert term.cfg.grasp_cfg.ramp_time_s == 0.200
+
+    # Env 0 stays ready for 12 substeps. Env 1 loses alignment at substep 11.
+    pred = torch.zeros(2, 10)
+    pred[:, 8] = 1.0
+    for tick in range(1, 52):
+      pred[1, 8] = float(tick != 11)
+      if tick > 12:
+        pred[0, 8] = 0.0  # Occlusion must not undo a latched grasp.
+      term.set_vision_estimates(pred, None)
+      term.apply_actions()
+      assert term.grasp_latched.tolist() == [tick >= 12, tick >= 23]
+      assert term.gripper_cmd[0, 0].item() == pytest.approx(max(0, tick - 11) / 40, abs=1e-6)
+    term.reset(torch.tensor([0]))
+    assert term.grasp_latched.tolist() == [False, True]
+    assert term.gripper_cmd[0, 0] == 0
+    assert term._vision_grasp_dwell_s[0] == 0
+  finally:
+    env.close()

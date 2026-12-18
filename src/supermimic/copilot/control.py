@@ -8,7 +8,6 @@ table, or manipulation task.
 from __future__ import annotations
 
 import torch
-from mjlab.utils.lab_api.math import quat_apply, quat_from_matrix
 
 
 def compute_linear_spatial_gate(
@@ -63,6 +62,8 @@ def quat_from_axis_in_frame(
   with ``z_w >= 0``.  Uses only robot proprioception ``frame_quat_w`` and the
   vision-predicted local axis vector.
   """
+  from mjlab.utils.lab_api.math import quat_apply, quat_from_matrix
+
   y_hat = quat_apply(frame_quat_w, axis_in_frame)
   y_norm = torch.norm(y_hat, dim=-1, keepdim=True)
   fallback_y = torch.zeros_like(y_hat)
